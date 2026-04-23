@@ -27,3 +27,16 @@ test_audio.wav
 frontend/dist/
 frontend/node_modules/
 .venv/
+
+# AI assistant scratch
+.claude/
+.cursor/
+
+# Ad-hoc verification scripts + scratch commit messages
+tmp_*.py
+.commit_msg_*.txt
+
+# Python tooling extras
+*.pyo
+.coverage
+htmlcov/
