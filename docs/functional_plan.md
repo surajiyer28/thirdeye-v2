@@ -1,6 +1,6 @@
 # Third Eye V2 — Functional Hardening Plan
 
-**Status:** Active. Living document — update as flows come online.
+**Status:** W1–W11 landed. Functional round complete; see §1 for remaining ⚠️/⏸ items and §7 for explicitly deferred scope.
 **Branch:** `functional` (baseline on `main`, rollback target is commit `66513b7`).
 **Last updated:** 2026-04-23.
 
@@ -28,9 +28,9 @@ When a flow comes online, tick its box in §1 and add a one-line "verified via" 
 | F1 | Auth (signup → verify → login → JWT) | ✅ works | Verified in Phase 1 tests. |
 | F2 | Source registration (CRUD) | ✅ works | Verified in Phase 1 tests. |
 | F3 | Go Live → client captures camera + mic + pushes stream | ✅ works | W3 ships the capture pipeline; W9 adds `LocalCameraPreview` self-view on Chat + Live so the press is visually confirmable. |
-| F4 | Passive capture → Memory (RecallAI arm) | ❌ blocked by F3 | `/capture/upload/*` works via curl; triage runs; no client hook. |
-| F5 | Monitoring → vision analysis → alert (ThirdEye arm) | ❌ blocked by F3 | `monitoring_graph` + `camera_service` wired, but no frames ever arrive. |
-| F6 | Alert delivery (WS → UI) | ⚠️ partial | `/ws/alerts` + `useAlerts` wired; email + push dispatchers exist; end-to-end unverified; needs FCM token flow. |
+| F4 | Passive capture → Memory (RecallAI arm) | ✅ works | W4 — audio chunks over /ws/capture land as Memory rows with transcript, Claude summary, entities, and image_refs pulled from the frame buffer. Verified with a 17s speech clip: tier=2, 4 entities stored (Alice/tomorrow/3 PM/quarterly), vector + graph search hit. |
+| F5 | Monitoring → vision analysis → alert (ThirdEye arm) | ✅ works | W5 — per-frame monitoring arm fans out to active tasks, one Gemini call shared across N tasks. Verified with a person-silhouette JPEG: query_match=True, 3 tasks each fired an Alert within ~1 s. |
+| F6 | Alert delivery (WS → UI) | ✅ works | W6 — fixed the broadcast payload (full 14-field Alert shape, not partial 7-field) and the ack response (full AlertOut, not the old 2-field). Verified via synthetic + real alerts. |
 | F7 | Chat Q&A (text, memory-grounded) | ✅ works | Verified in Phase 4 tests. |
 | F8 | Proactive Notification Agent (new-capture trigger) | ✅ works | W7 — `proactive_agent.on_new_capture` fires after memory arm, emits Notification + WS + push. Location-change trigger deferred. |
 | F9 | FCM registration + push delivery | ⚠️ wired, not delivery-verified | W8 — `/api/v1/auth/fcm-token` (POST/DELETE) + `frontend/lib/push.ts` + FCM service worker all in place; `alert_node` / `proactive_agent` dispatch runs end-to-end; real push delivery requires a provisioned Firebase project + VAPID key (not yet set up). |
@@ -423,7 +423,11 @@ Each line is a single PR-sized commit on `functional`. Tick as done.
     - Settings has no UI to create / list / delete privacy zones — backend works, surface is W11 material.
     - Triage's privacy-blocked path leaves four `processing_queue` rows in `pending` forever (the session is marked `stored` but jobs are never collected). Cosmetic but slowly-growing DB noise; tighten on a later sweep.
     - Tier is not explicitly set to 3 on privacy/quiet-hours discard — it stays at the TriageState default (effectively 2 when read via `triage_result.get("tier", 2)`). Memory row has empty transcript/summary, so user-visible impact is nil.
-- [ ] **W11** — README + deploy-run instructions update. Final commit.
+- [x] **W11** — README + deploy-run instructions. ✅ done.
+  - New top-level `README.md` — pitch, status snapshot, prerequisites (incl. "what degrades without which key" table), first-time setup, frontend run, an 11-step demo walkthrough that exercises every green flow end-to-end, project layout, common tasks (rebuild, log tail, DB reset, synthetic alert), branch layout + rollback, deferred-scope list.
+  - §1 of this doc retired three stale ❌/⚠️ rows (F4, F5, F6) that had been superseded by W4/W5/W6 but never updated in-line — they now reflect reality.
+  - Header of this doc bumped from "Active" to "W1–W11 landed. Functional round complete."
+  - Docs-only commit — no backend/frontend/config touched.
 
 Commit protocol: each Wn is one commit on `functional` with a message following the existing repo style (subject < 72, one-paragraph body explaining why, `Co-Authored-By: Claude Opus 4.7`). Push is not required unless the user asks.
 
