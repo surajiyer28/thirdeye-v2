@@ -366,16 +366,197 @@ async def _invoke_memory_arm_stub(
     duration_ms: Optional[int],
     ts: datetime,
 ) -> None:
-    # W4 will:
-    #   - run triage_graph on (audio_path, window frames from buffer)
-    #   - if tier in {1, 2}: pipeline.process_audio(audio_path) with source_id
-    #   - create Memory row under ctx.session_id, attach image_refs
-    #   - fire proactive_agent.on_new_capture (W7/F8)
-    logger.debug(
-        "memory_arm[STUB] user={} session={} source={} audio={} window_frames={}",
-        ctx.user_id, ctx.session_id, source_id, audio_path,
-        len(get_frames_in_window(ctx.user_id, source_id, 15.0)),
+    """Dispatch one audio chunk through triage + pipeline.
+
+    Fire-and-forget — we do not block on_audio_chunk (and therefore the
+    /ws/capture ack) on heavy work like Whisper or Claude calls. Errors
+    surface in backend logs only.
+    """
+    asyncio.create_task(
+        _memory_arm_worker(
+            user_id=ctx.user_id,
+            parent_session_id=ctx.session_id,
+            source_id=source_id,
+            audio_path=audio_path,
+            duration_ms=duration_ms,
+            ts=ts,
+        )
     )
+
+
+async def _memory_arm_worker(
+    user_id: str,
+    parent_session_id: str,
+    source_id: str,
+    audio_path: Path,
+    duration_ms: Optional[int],
+    ts: datetime,
+) -> None:
+    """Background worker that runs the memory arm for one audio chunk.
+
+    Design: each audio chunk becomes its own `CaptureSession` (trigger='vad')
+    with one Memory row and four processing_queue jobs (whisper / embedding /
+    ner / summarise). This keeps the RecallAI pipeline assumption of
+    one-memory-per-session intact without mutating the parent 'live_camera'
+    session that the /ws/capture handler owns.
+
+    Image refs are pulled from the FrameBuffer snapshot (per-source, last
+    audio-chunk window) and attached before the embeddings are computed so
+    the summariser has useful context.
+    """
+    from backend.database import async_session_factory
+    from backend.models.capture_session import CaptureSession
+    from backend.models.memory import Memory
+    from backend.services.capture import capture_service
+    from backend.services.capture.pipeline import run_pipeline
+    from backend.agents.triage_graph import run_triage
+    from backend.shared.app_state import SourceCapabilities
+
+    window_seconds = max((duration_ms or 0) / 1000.0, 5.0) + 2.0
+    frames = get_frames_in_window(user_id, source_id, window_seconds)
+    image_refs = _image_refs_from_frames(frames)
+
+    capabilities: SourceCapabilities = {
+        "has_audio": True,
+        "has_video": bool(frames),
+        "is_mobile": False,
+        "is_wearable": False,
+        "pov": "first_person",
+        "fixed_location": None,
+    }
+
+    try:
+        async with async_session_factory() as db:
+            # -------- 1. per-chunk CaptureSession --------
+            parent = await db.get(CaptureSession, parent_session_id)
+            session = await capture_service.create_session(
+                db,
+                user_id=user_id,
+                trigger="vad",
+                status="processing",
+                source_id=source_id,
+                place_name=parent.place_name if parent else None,
+                gps_lat=parent.gps_lat if parent else None,
+                gps_lng=parent.gps_lng if parent else None,
+                source_device="live_camera",
+            )
+
+            # -------- 2. Memory row + queue jobs --------
+            await capture_service.create_memory_for_session(
+                db,
+                session_id=session.id,
+                user_id=user_id,
+                source_id=source_id,
+                source_type="phone",
+                capture_trigger="vad",
+            )
+            if image_refs:
+                mem = await _get_session_memory(db, session.id)
+                if mem is not None:
+                    mem.image_refs = image_refs
+                    await db.commit()
+
+            await capture_service.enqueue_jobs(
+                db,
+                session.id,
+                ["whisper", "embedding", "ner", "summarise"],
+                payload_path=str(audio_path),
+            )
+
+            # -------- 3. Triage gate --------
+            raw_content = {
+                "type": "audio",
+                "path": str(audio_path),
+                "duration_ms": duration_ms,
+                "source_id": source_id,
+                "frame_count": len(frames),
+            }
+            triage_result = await run_triage(
+                session_id=session.id,
+                user_id=user_id,
+                source_id=source_id,
+                source_capabilities=capabilities,
+                raw_content=raw_content,
+            )
+            tier = triage_result.get("tier", 2)
+            routing = triage_result.get("routing_decision", "full_pipeline")
+
+            mem = await _get_session_memory(db, session.id)
+            if mem is not None:
+                mem.tier = tier
+                await db.commit()
+
+            if routing == "discard":
+                logger.info(
+                    "memory_arm: session={} discarded (tier={} reasons={})",
+                    session.id, tier, triage_result.get("tier_reasons"),
+                )
+                session.status = "stored"
+                session.ended_at = datetime.now(timezone.utc)
+                await db.commit()
+                # Remove the disk file for Tier 3 / discarded chunks so we
+                # don't hoard silence. Best-effort.
+                try:
+                    audio_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                return
+
+            # -------- 4. Real pipeline --------
+            logger.info(
+                "memory_arm: running pipeline for session={} tier={} routing={} frames={}",
+                session.id, tier, routing, len(frames),
+            )
+            await run_pipeline(
+                db=db,
+                session_id=session.id,
+                media_type="audio",
+                payload_path=str(audio_path),
+                user_id=user_id,
+                source_id=source_id,
+                capabilities=capabilities,
+            )
+
+    except Exception as exc:  # pragma: no cover — log-only
+        logger.exception(
+            "memory_arm: worker crashed user={} parent={} audio={}: {}",
+            user_id, parent_session_id, audio_path, exc,
+        )
+
+
+def _image_refs_from_frames(frames: list[BufferedFrame]) -> Optional[dict]:
+    """Compact snapshot of buffered frames suitable to drop into memory.image_refs.
+
+    We keep the count and the earliest/latest timestamps plus the base64 of
+    the first and last frames. The middle frames are dropped to keep the
+    JSON column small — ~60 KiB ceiling per Memory row.
+    """
+    if not frames:
+        return None
+    sampled: list[dict] = []
+    for idx in sorted({0, len(frames) - 1}):
+        f = frames[idx]
+        sampled.append({
+            "ts": f.ts.isoformat(),
+            "frame_b64": f.frame_b64,
+        })
+    return {
+        "count": len(frames),
+        "first_ts": frames[0].ts.isoformat(),
+        "last_ts": frames[-1].ts.isoformat(),
+        "samples": sampled,
+    }
+
+
+async def _get_session_memory(db, session_id: str):
+    """Return the first Memory attached to a session (there is only ever one)."""
+    from sqlalchemy import select
+    from backend.models.memory import Memory
+
+    result = await db.execute(
+        select(Memory).where(Memory.session_id == session_id).limit(1)
+    )
+    return result.scalar_one_or_none()
 
 
 async def _invoke_monitoring_arm_stub(

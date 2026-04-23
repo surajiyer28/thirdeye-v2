@@ -17,6 +17,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY backend/requirements.txt /app/backend/requirements.txt
 RUN pip install --upgrade pip && pip install -r /app/backend/requirements.txt
 
+# spaCy English model used by ner_service. The smaller 'en_core_web_sm' is
+# preferred for container image size; ner_service falls back cleanly if it
+# can't load a model.
+RUN python -m spacy download en_core_web_sm
+
 COPY backend /app/backend
 
 EXPOSE 8080

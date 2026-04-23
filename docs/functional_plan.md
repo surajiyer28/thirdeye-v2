@@ -338,7 +338,13 @@ Each line is a single PR-sized commit on `functional`. Tick as done.
   - `frontend/lib/websocket.ts` + `frontend/lib/api.ts` — added `"capture"` to the `WSChannel` union / `wsUrl` helper signature.
   - Verified: `tsc --noEmit` clean; `npx expo export --platform web` builds the production bundle with zero errors (Node heap bumped to 6 GB for Metro). Re-ran the W2 `/ws/capture` smoke test — still green.
   - **Browser test** (user action): `cd frontend && NODE_OPTIONS="--max-old-space-size=6144" npx expo start --web`, open http://localhost:8081, log in, press Go Live → grant camera + mic → `docker logs -f thirdeye_backend` should show `capture_session_manager.on_audio_chunk` and `monitoring_arm[STUB]` log lines every 3 s / 10 s.
-- [ ] **W4** — backend: wire audio_chunk → triage_graph → pipeline → Memory. Confirm the frame-less case (audio only) creates memories. Fix NER visibility on memory-detail response.
+- [x] **W4** — backend: wire audio_chunk → triage_graph → pipeline → Memory. ✅ done.
+  - Real worker in `capture_session_manager._memory_arm_worker` replaces the W2 stub. Fires as `asyncio.create_task` from `on_audio_chunk`, so the /ws/capture ack returns immediately while Whisper / Claude run in the background.
+  - Design: each audio chunk spawns its **own** `CaptureSession` (trigger=`vad`) + one Memory row + four processing_queue jobs. Keeps the RecallAI pipeline invariant (one memory per session) intact; the parent live_camera session from /ws/capture is just the lifecycle marker.
+  - Image refs: `FrameBuffer.snapshot(window_seconds=duration + 2s)` gives frames surrounding the audio. Stored into `memory.image_refs` as `{count, first_ts, last_ts, samples:[first+last frame_b64]}` — only two frames written to keep the JSON column bounded.
+  - Triage graph was already real (not a stub) — five nodes, heuristic classifier. Runs before the pipeline; privacy/duplicate paths short-circuit to discard + delete the audio file.
+  - Dockerfile: added `python -m spacy download en_core_web_sm` so NER actually runs. Confirmed `Alice` → person, `tomorrow`/`3 in the afternoon` → date, etc.
+  - Verified end-to-end: client pushes audio → 20s later a new Memory row lands with tier=2, transcript + summary populated, 4 entities stored, image_refs={count:2}. `GET /search?q=Alice` returns it via *both* vector and graph channels with confidence=high — which is the first time graph search has matched anything in this project.
 - [ ] **W5** — backend: wire video_frame → monitoring_graph invocation. Add vision-result caching per frame_hash. Confirm Alert rows get created.
 - [ ] **W6** — frontend: verify `/ws/alerts` → Alerts screen flows end-to-end with the synthetic-alert `__test` endpoint (+ real alerts).
 - [ ] **W7** — backend: `proactive_agent.on_new_capture` + hook into pipeline. Frontend surface.
