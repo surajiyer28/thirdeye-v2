@@ -25,7 +25,6 @@ from backend.models.alert import Alert
 from backend.models.notification import Notification
 from backend.models.user import User
 from backend.schemas.alert import (
-    AcknowledgeResponse,
     AlertListOut,
     AlertOut,
     NotificationListOut,
@@ -85,12 +84,18 @@ async def unread_count(
     return UnreadCountOut(unread=result.scalar_one())
 
 
-@router.post("/api/v1/alerts/{alert_id}/acknowledge", response_model=AcknowledgeResponse)
+@router.post("/api/v1/alerts/{alert_id}/acknowledge", response_model=AlertOut)
 async def acknowledge_alert(
     alert_id: str,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_active_user),
-) -> AcknowledgeResponse:
+) -> Alert:
+    """Mark the alert as read + acknowledged.
+
+    Returns the full updated Alert row (not the old AcknowledgeResponse
+    shape) so the frontend's useAlerts hook can replace the card in
+    place without a separate refetch.
+    """
     result = await db.execute(
         select(Alert).where(Alert.id == alert_id, Alert.user_id == current_user.id)
     )
@@ -102,8 +107,8 @@ async def acknowledge_alert(
     alert.is_read = True
     alert.acknowledged_at = now
     await db.commit()
-
-    return AcknowledgeResponse(alert_id=alert_id, acknowledged_at=now)
+    await db.refresh(alert)
+    return alert
 
 
 @router.post("/api/v1/alerts/{alert_id}/dismiss", status_code=status.HTTP_204_NO_CONTENT)
@@ -163,18 +168,10 @@ async def create_test_alert(
     db.add(alert)
     await db.commit()
     await db.refresh(alert)
-    await broadcast_alert(
-        current_user.id,
-        {
-            "id": alert.id,
-            "task_id": None,
-            "source_id": None,
-            "severity": alert.severity,
-            "title": alert.title,
-            "message": alert.message,
-            "created_at": alert.created_at.isoformat(),
-        },
-    )
+    # Send the full Alert shape (matching the frontend's Alert interface) so
+    # useAlerts can render thumbnails + chips live without a refetch.
+    from backend.agents.monitoring_graph import _alert_to_dict
+    await broadcast_alert(current_user.id, _alert_to_dict(alert, current_user.id))
     return alert
 
 

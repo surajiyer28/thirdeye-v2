@@ -280,6 +280,32 @@ async def dedup_alert_node(state: MonitoringState) -> MonitoringState:
 # Node: AlertNode
 # ---------------------------------------------------------------------------
 
+def _alert_to_dict(alert: Alert, user_id: str) -> dict[str, Any]:
+    """Serialise an Alert row into the shape the frontend's `Alert` interface
+    expects. All fields must be present (None is fine) so the live-push
+    merge in useAlerts produces a complete, renderable object."""
+    return {
+        "id": alert.id,
+        "user_id": user_id,
+        "task_id": alert.task_id,
+        "source_id": alert.source_id,
+        "severity": alert.severity,
+        "title": alert.title,
+        "message": alert.message,
+        "frame_url": alert.frame_url,
+        "frame_base64": alert.frame_base64,
+        "detected_objects": alert.detected_objects,
+        "is_read": alert.is_read,
+        "is_dismissed": alert.is_dismissed,
+        "acknowledged_at": (
+            alert.acknowledged_at.isoformat()
+            if alert.acknowledged_at
+            else None
+        ),
+        "created_at": alert.created_at.isoformat(),
+    }
+
+
 async def alert_node(state: MonitoringState, db: AsyncSession) -> MonitoringState:
     """Create Alert record, broadcast via WebSocket, set cooldown, update task."""
     if state.get("skip") or not state.get("should_alert"):
@@ -312,16 +338,10 @@ async def alert_node(state: MonitoringState, db: AsyncSession) -> MonitoringStat
     db.add(alert)
     await db.flush()   # Get ID without committing (caller commits)
 
-    # 2. Broadcast via WebSocket
-    await broadcast_alert(user_id, {
-        "id": alert.id,
-        "task_id": task_id,
-        "source_id": source_id,
-        "severity": severity,
-        "title": title,
-        "message": message,
-        "created_at": alert.created_at.isoformat(),
-    })
+    # 2. Broadcast via WebSocket. Send the full Alert shape (matching the
+    # frontend's Alert interface) so useAlerts can render the thumbnail +
+    # detected-objects chips live without a refetch.
+    await broadcast_alert(user_id, _alert_to_dict(alert, user_id))
 
     # 2b. Dispatch out-of-band notifications (email + push).
     # Load the user row to get email + fcm_token. Failures here must NOT
