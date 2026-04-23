@@ -27,7 +27,7 @@ When a flow comes online, tick its box in §1 and add a one-line "verified via" 
 |---|---|---|---|
 | F1 | Auth (signup → verify → login → JWT) | ✅ works | Verified in Phase 1 tests. |
 | F2 | Source registration (CRUD) | ✅ works | Verified in Phase 1 tests. |
-| F3 | Go Live → client captures camera + mic + pushes stream | ❌ broken | No client capture code. Core blocker — everything downstream fails because of this. |
+| F3 | Go Live → client captures camera + mic + pushes stream | ✅ works | W3 ships the capture pipeline; W9 adds `LocalCameraPreview` self-view on Chat + Live so the press is visually confirmable. |
 | F4 | Passive capture → Memory (RecallAI arm) | ❌ blocked by F3 | `/capture/upload/*` works via curl; triage runs; no client hook. |
 | F5 | Monitoring → vision analysis → alert (ThirdEye arm) | ❌ blocked by F3 | `monitoring_graph` + `camera_service` wired, but no frames ever arrive. |
 | F6 | Alert delivery (WS → UI) | ⚠️ partial | `/ws/alerts` + `useAlerts` wired; email + push dispatchers exist; end-to-end unverified; needs FCM token flow. |
@@ -403,7 +403,15 @@ Each line is a single PR-sized commit on `functional`. Tick as done.
   - Env: `.env.example` gains `EXPO_PUBLIC_FIREBASE_API_KEY / AUTH_DOMAIN / PROJECT_ID / STORAGE_BUCKET / MESSAGING_SENDER_ID / APP_ID / VAPID_KEY`. Backend `FIREBASE_CREDENTIALS` already existed.
   - Verified with `tmp_w8_test.py` (since deleted): login → `POST /auth/fcm-token` returns `{ok:true}`; `SELECT fcm_token FROM users …` confirms the write; `POST /alerts/__test` triggers `push_service: FIREBASE_CREDENTIALS not configured — push disabled` in backend logs (proves the dispatch path was reached); `DELETE /auth/fcm-token` returns 204 and the column is NULL again. `npx tsc --noEmit` clean. Real push delivery is explicitly out of scope — needs a provisioned Firebase project + real client token from a real browser/device (see §4 for provisioning steps).
   - Known limitation (deferred): `users.fcm_token` is a single column, so re-login on a new device overwrites the previous token. Multi-device push will need a `user_fcm_tokens` table (out of scope).
-- [ ] **W9** — frontend: add a `LocalCameraPreview` component to Chat/Live so the user sees their own camera while live.
+- [x] **W9** — frontend: `LocalCameraPreview` self-view on Chat + Live. ✅ done.
+  - New `frontend/components/ui/LocalCameraPreview.tsx` — platform-split preview tile. Web renders `<video autoPlay muted playsInline>` with `srcObject` assigned imperatively in a `useEffect` (React doesn't expose `srcObject` as a JSX prop); native renders a neutral "Preview available on web" placeholder. Always muted so the user's own mic never feeds back. Mirrors horizontally (`transform: scaleX(-1)`) to match every other video-call app.
+  - Two sizes via a single `size?: "small" | "large"` prop. Small = 160×120 corner overlay (used on Chat, `dismissible` + optional dev `stats` overlay showing `framesSent / audioChunksSent`). Large = 16:9 full-tile (used on Live grid, labelled with the source row's name). Element identity stays stable across `stream` null/not-null transitions to avoid flicker; the off-state is a camera-off icon + "Camera off" caption overlay rather than an unmount.
+  - Dismissal (Chat only) is self-contained — the component auto-reveals on the next `null → stream` transition so a second Go Live press brings the tile back without the parent babysitting.
+  - `app/(tabs)/chat.tsx` — renders the small overlay when `sessionState.isLive`, absolute-positioned bottom-right above the composer (zIndex 2). No layout restructuring; sits over the existing ScrollView.
+  - `app/(tabs)/live.tsx` — prepends the large tile to the camera grid when `sessionState.isLive && captureMediaStream`, labelled with `sources.find(s => s.id === captureSourceId)?.name ?? "This Browser"`. Also filters the server-driven `CameraFeed` for the capture source out of the grid so the browser's own stream isn't rendered twice (self-view is canonical for that source — the server never echoes the untouched frames back).
+  - No new deps, no backend changes, no new network calls — `useCaptureStream` remains the sole owner of `getUserMedia` and `/ws/capture`. Preview is strictly read-only.
+  - Verified: `npx tsc --noEmit` clean; `NODE_OPTIONS=--max-old-space-size=6144 npx expo export --platform web` completes (1.91 MB web bundle). Backend untouched (no backend files in the diff).
+  - **Browser verification step** for the user: `cd frontend && NODE_OPTIONS="--max-old-space-size=6144" npx expo start --web`, log in, press Go Live on Chat → a small self-view tile appears bottom-right with a pulsing red "LIVE" badge + `Frames N · Audio N` counter (dev build). Open the Live tab → the same stream appears as the first cell in the camera grid, tagged "This Browser" (or whatever the capture source is named). Press ✕ on Chat to hide; press Stop then Start again to bring it back.
 - [ ] **W10** — verification sweep: Timeline, Memory detail, Privacy zones, Quiet hours. Any gaps → patch.
 - [ ] **W11** — README + deploy-run instructions update. Final commit.
 

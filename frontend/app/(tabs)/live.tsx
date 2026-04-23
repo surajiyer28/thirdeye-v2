@@ -27,6 +27,7 @@ import { Ionicons } from "@expo/vector-icons";
 
 import { CameraFeed } from "../../components/ui/CameraFeed";
 import { LiveIndicator } from "../../components/ui/LiveIndicator";
+import { LocalCameraPreview } from "../../components/ui/LocalCameraPreview";
 import { useTheme } from "../../contexts/ThemeContext";
 import { useLive } from "../../hooks/useLive";
 import * as api from "../../lib/api";
@@ -53,6 +54,8 @@ export default function LiveScreen() {
     error,
     startSession,
     stopSession,
+    captureSourceId,
+    captureMediaStream,
   } = useLive();
 
   const [addOpen, setAddOpen] = useState(false);
@@ -204,15 +207,35 @@ export default function LiveScreen() {
           </View>
         ) : (
           <View style={styles.grid}>
-            {sources.map((s) => (
-              <View key={s.id} style={styles.gridItem}>
-                <CameraFeed
-                  source={s}
-                  frame={frames.get(s.id) ?? null}
-                  isLive={sessionState.isLive}
+            {/* W9: self-view occupies the first grid cell while streaming.
+                Renders the raw MediaStream from useCaptureStream — distinct
+                from CameraFeed below, which shows server-analysed frames. */}
+            {sessionState.isLive && captureMediaStream ? (
+              <View key="__self_view" style={styles.gridItem}>
+                <LocalCameraPreview
+                  size="large"
+                  stream={captureMediaStream}
+                  label={
+                    sources.find((s) => s.id === captureSourceId)?.name ??
+                    "This Browser"
+                  }
                 />
               </View>
-            ))}
+            ) : null}
+            {sources
+              // Hide the server-side tile for the browser-capture source —
+              // the self-view above is the canonical view of that stream and
+              // the server never renders its own frames back for it.
+              .filter((s) => s.id !== captureSourceId)
+              .map((s) => (
+                <View key={s.id} style={styles.gridItem}>
+                  <CameraFeed
+                    source={s}
+                    frame={frames.get(s.id) ?? null}
+                    isLive={sessionState.isLive}
+                  />
+                </View>
+              ))}
           </View>
         )}
 

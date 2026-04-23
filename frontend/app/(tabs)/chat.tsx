@@ -30,6 +30,7 @@ import { Ionicons } from "@expo/vector-icons";
 
 import { ChatBubble } from "../../components/ChatBubble";
 import { LiveIndicator } from "../../components/ui/LiveIndicator";
+import { LocalCameraPreview } from "../../components/ui/LocalCameraPreview";
 import { useTheme } from "../../contexts/ThemeContext";
 import { useApi } from "../../hooks/useApi";
 import { useChat } from "../../hooks/useChat";
@@ -50,6 +51,9 @@ export default function ChatScreen() {
     stopSession,
     toggleConversation,
     error: liveError,
+    captureMediaStream,
+    captureFramesSent,
+    captureAudioChunksSent,
   } = useLive();
   const [starting, setStarting] = useState(false);
 
@@ -188,6 +192,29 @@ export default function ChatScreen() {
           <Ionicons name="send" size={18} color="#fff" />
         </Pressable>
       </View>
+
+      {/* W9: self-view overlay. Rendered last so it paints over the
+          ScrollView but sits under the Go Live card (which is above it in
+          normal flow). dismissible: user can tap ✕; re-appears on the next
+          Go Live toggle via stream null → non-null transition inside the
+          preview component. */}
+      {sessionState.isLive ? (
+        <LocalCameraPreview
+          size="small"
+          stream={captureMediaStream}
+          label="You"
+          dismissible
+          stats={
+            __DEV__
+              ? {
+                  framesSent: captureFramesSent,
+                  audioChunksSent: captureAudioChunksSent,
+                }
+              : null
+          }
+          style={styles.selfViewCorner}
+        />
+      ) : null}
     </KeyboardAvoidingView>
   );
 }
@@ -377,5 +404,14 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     alignItems: "center",
     justifyContent: "center",
+  },
+  selfViewCorner: {
+    position: "absolute",
+    right: Spacing.lg,
+    // Sits above the composer (~68px tall incl. border) with a margin so it
+    // never overlaps the send button. ScrollView lives above us so
+    // interactions pass through as long as the overlay is outside the list.
+    bottom: 84,
+    zIndex: 2,
   },
 });
