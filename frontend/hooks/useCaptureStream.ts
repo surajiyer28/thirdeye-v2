@@ -265,7 +265,14 @@ export function useCaptureStream({
               setIsStreaming(true);
 
               // Kick off audio chunking and periodic frame grab.
-              startRecorder(mediaStream);
+              // MediaRecorder is configured for audio/webm — hand it an
+              // audio-only stream, otherwise Chromium throws
+              // "Failed to execute 'start' on 'MediaRecorder'" when the
+              // mimeType doesn't match the stream's video track. Video
+              // frames are still sourced from the full mediaStream via
+              // the canvas grabber below.
+              const audioOnly = new MediaStream(mediaStream.getAudioTracks());
+              startRecorder(audioOnly);
 
               if (frameLoopRef.current) {
                 clearInterval(frameLoopRef.current);
