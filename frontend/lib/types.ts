@@ -379,7 +379,8 @@ export interface QuietHoursSettings {
 
 export interface RetentionPolicy {
   casual_days: number;
-  important_indefinite: boolean;
+  important_days: number;
+  never_delete_tier1: boolean;
 }
 
 // ---------------------------------------------------------------------------

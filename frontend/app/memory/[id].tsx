@@ -8,6 +8,7 @@ import React from "react";
 import {
   Alert as RNAlert,
   ActivityIndicator,
+  Image,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -147,6 +148,8 @@ export default function MemoryDetailScreen() {
         </>
       ) : null}
 
+      <FrameSamples refs={memory.image_refs} />
+
       {memory.summary ? (
         <>
           <Text style={[styles.sectionTitle, { color: colors.text }]}>
@@ -183,6 +186,53 @@ export default function MemoryDetailScreen() {
         </Text>
       </Pressable>
     </ScrollView>
+  );
+}
+
+// The audio-arm memory worker attaches a compact snapshot of the video
+// buffer around the audio event to ``memory.image_refs``. Shape is
+// ``{count, first_ts, last_ts, samples: [{ts, frame_b64}, ...]}`` — the
+// backend caps samples at first+last frames to keep the JSONB payload
+// small. Anything that doesn't look like that (legacy ``{paths: [...]}``
+// rows or null) silently renders nothing.
+type FrameSample = { ts?: string; frame_b64?: unknown };
+
+function FrameSamples({ refs }: { refs: Record<string, unknown> | undefined }) {
+  const { colors } = useTheme();
+  if (!refs || typeof refs !== "object") return null;
+  const samples = Array.isArray((refs as { samples?: unknown }).samples)
+    ? ((refs as { samples: FrameSample[] }).samples)
+    : [];
+  const withB64 = samples.filter(
+    (s): s is { ts?: string; frame_b64: string } =>
+      s != null && typeof s.frame_b64 === "string" && s.frame_b64.length > 0
+  );
+  if (withB64.length === 0) return null;
+  const count =
+    typeof (refs as { count?: unknown }).count === "number"
+      ? ((refs as { count: number }).count)
+      : withB64.length;
+
+  return (
+    <>
+      <Text style={[styles.sectionTitle, { color: colors.text }]}>
+        Frames{count !== withB64.length ? ` (${withB64.length} of ${count})` : ` (${count})`}
+      </Text>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.frameRow}
+      >
+        {withB64.map((s, i) => (
+          <Image
+            key={i}
+            source={{ uri: `data:image/jpeg;base64,${s.frame_b64}` }}
+            style={[styles.frameThumb, { borderColor: colors.border }]}
+            resizeMode="cover"
+          />
+        ))}
+      </ScrollView>
+    </>
   );
 }
 
@@ -243,6 +293,14 @@ const styles = StyleSheet.create({
   },
   tagText: { fontSize: FontSize.sm, fontWeight: "600" },
   tagType: { fontSize: FontSize.xs },
+  frameRow: { gap: Spacing.sm, paddingVertical: Spacing.xs },
+  frameThumb: {
+    width: 160,
+    height: 90,
+    borderRadius: BorderRadius.md,
+    borderWidth: 1,
+    backgroundColor: "#000",
+  },
   body: { fontSize: FontSize.md, lineHeight: 24 },
   transcriptBox: {
     borderWidth: 1,

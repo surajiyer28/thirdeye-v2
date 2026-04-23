@@ -39,8 +39,19 @@ export default function SettingsScreen() {
   const { colors } = useTheme();
   const { user, logout } = useAuth();
 
-  const quietApi = useApi<QuietHoursSettings>(() => api.getQuietHours(), []);
+  // Quiet hours returns `null` for users who've never configured a window;
+  // treat that as "unset" and render the editor with safe defaults so the
+  // first-save path isn't gated behind an error state.
+  const quietApi = useApi<QuietHoursSettings | null>(
+    () => api.getQuietHours(),
+    []
+  );
   const retentionApi = useApi<RetentionPolicy>(() => api.getRetention(), []);
+  const quietInitial: QuietHoursSettings = quietApi.data ?? {
+    enabled: false,
+    start: "22:00",
+    end: "07:00",
+  };
 
   return (
     <ScrollView
@@ -88,17 +99,17 @@ export default function SettingsScreen() {
 
       {/* Quiet hours */}
       <Section title="Quiet hours">
-        {quietApi.loading ? (
+        {quietApi.loading && !quietApi.data ? (
           <ActivityIndicator color={colors.primary} />
-        ) : quietApi.data ? (
-          <QuietHoursEditor
-            initial={quietApi.data}
-            onSaved={() => quietApi.refetch()}
-          />
-        ) : (
+        ) : quietApi.error ? (
           <Text style={{ color: colors.textMuted }}>
             Could not load settings.
           </Text>
+        ) : (
+          <QuietHoursEditor
+            initial={quietInitial}
+            onSaved={() => quietApi.refetch()}
+          />
         )}
       </Section>
 
@@ -352,7 +363,7 @@ function RetentionEditor({
 }) {
   const { colors } = useTheme();
   const [days, setDays] = useState(String(initial.casual_days));
-  const [important, setImportant] = useState(initial.important_indefinite);
+  const [important, setImportant] = useState(initial.never_delete_tier1);
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
@@ -365,9 +376,14 @@ function RetentionEditor({
     }
     setSaving(true);
     try {
+      // Keep important_days untouched (no UI yet) and send the full shape
+      // the backend expects — the W6 audit rule: never POST a partial body
+      // when the server Pydantic model uses defaults (it would silently
+      // overwrite unrelated fields with the schema defaults).
       await api.setRetention({
         casual_days: parsed,
-        important_indefinite: important,
+        important_days: initial.important_days,
+        never_delete_tier1: important,
       });
       onSaved();
     } catch (e) {

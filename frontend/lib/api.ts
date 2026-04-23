@@ -428,8 +428,10 @@ export const createPrivacyZone = (zone: {
 export const deletePrivacyZone = (id: string) =>
   del<void>(`/privacy/zones/${id}`);
 
+// Backend returns null when quiet hours were never configured; clients must
+// handle that as "unset" rather than "missing", so the type is nullable.
 export const getQuietHours = () =>
-  get<QuietHoursSettings>("/privacy/quiet-hours");
+  get<QuietHoursSettings | null>("/privacy/quiet-hours");
 
 export const setQuietHours = (body: QuietHoursSettings) =>
   postJson<QuietHoursSettings>("/privacy/quiet-hours", body);
