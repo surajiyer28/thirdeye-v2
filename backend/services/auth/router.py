@@ -16,6 +16,7 @@ from backend.config import settings
 from backend.database import get_db
 from backend.models.user import User
 from backend.schemas.auth import (
+    FcmTokenRegister,
     ResendVerificationRequest,
     Token,
     UserCreate,
@@ -186,3 +187,51 @@ async def logout(
     # a no-op the client uses to drop its stored token.
     logger.info("User logged out: {email}", email=current_user.email)
     return {"message": "Logged out"}
+
+
+# ---------------------------------------------------------------------------
+# FCM token registration (W8 — Flow F9)
+# ---------------------------------------------------------------------------
+
+@router.post("/fcm-token")
+async def register_fcm_token(
+    body: FcmTokenRegister,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+) -> dict:
+    """Store the caller's current FCM token on their user row.
+
+    The ``users.fcm_token`` column holds a single token, so repeated calls
+    simply overwrite the previous value — multi-device push is deferred.
+    Only the first 12 chars of the token are ever logged.
+    """
+    current_user.fcm_token = body.token
+    await db.commit()
+    logger.info(
+        "fcm_token registered: user={} platform={} token_prefix={}…",
+        current_user.id,
+        body.platform,
+        body.token[:12],
+    )
+    return {"ok": True}
+
+
+@router.delete("/fcm-token", status_code=status.HTTP_204_NO_CONTENT)
+async def clear_fcm_token(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+) -> None:
+    """Clear the caller's FCM token (called from the client on logout).
+
+    Idempotent — clearing an already-null token returns 204 and logs once.
+    """
+    had_token = bool(current_user.fcm_token)
+    prefix = (current_user.fcm_token or "")[:12]
+    current_user.fcm_token = None
+    await db.commit()
+    logger.info(
+        "fcm_token cleared: user={} had_token={} prev_prefix={}…",
+        current_user.id,
+        had_token,
+        prefix,
+    )

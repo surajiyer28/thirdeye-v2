@@ -205,6 +205,13 @@ export const me = () => get<User>("/auth/me");
 
 export const logout = () => postJson<void>("/auth/logout");
 
+export const registerFcmToken = (
+  token: string,
+  platform: "web" | "ios" | "android"
+) => postJson<{ ok: boolean }>("/auth/fcm-token", { token, platform });
+
+export const unregisterFcmToken = () => del<void>("/auth/fcm-token");
+
 // ---------------------------------------------------------------------------
 // Sources
 // ---------------------------------------------------------------------------

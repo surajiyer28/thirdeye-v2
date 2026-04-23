@@ -21,6 +21,7 @@ import React, {
 } from "react";
 
 import * as api from "../lib/api";
+import { registerPushToken, unregisterPushToken } from "../lib/push";
 import type { User } from "../lib/types";
 
 interface AuthState {
@@ -101,6 +102,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         await api.setToken(tok.access_token);
         const u = await api.me();
         setUser(u);
+        // Fire-and-forget: push registration must never block the login
+        // happy path. The push module swallows its own errors.
+        void registerPushToken();
         return u;
       } catch (e: unknown) {
         const msg = e instanceof Error ? e.message : "Login failed";
@@ -137,6 +141,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     try {
+      // Best-effort: clear the FCM token server-side + locally before we
+      // drop the JWT. Fire-and-forget — logout must always succeed.
+      void unregisterPushToken();
       // Best-effort server-side logout; ignore failures.
       await api.logout().catch(() => undefined);
     } finally {

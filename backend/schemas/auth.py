@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, EmailStr
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 
 class UserCreate(BaseModel):
@@ -34,3 +34,15 @@ class UserResponse(BaseModel):
     is_verified: bool
     created_at: datetime
     last_login: Optional[datetime] = None
+
+
+class FcmTokenRegister(BaseModel):
+    """Request body for POST /api/v1/auth/fcm-token.
+
+    The single ``users.fcm_token`` column only keeps the most recent token,
+    so the client always sends the fresh device-scoped token after granting
+    notification permission. Multi-device push is deferred (W8 guardrails).
+    """
+
+    token: str = Field(..., min_length=1, max_length=512)
+    platform: Literal["web", "ios", "android"]

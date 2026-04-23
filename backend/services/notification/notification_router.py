@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from loguru import logger
+
 from fastapi import (
     APIRouter,
     Depends,
@@ -172,6 +174,23 @@ async def create_test_alert(
     # useAlerts can render thumbnails + chips live without a refetch.
     from backend.agents.monitoring_graph import _alert_to_dict
     await broadcast_alert(current_user.id, _alert_to_dict(alert, current_user.id))
+
+    # W8: also exercise the push fan-out path so __test mirrors the full
+    # alert_node dispatch chain. If the user has no fcm_token, or Firebase
+    # creds are unset, dispatch_push no-ops cleanly.
+    try:
+        from backend.services.notification import push_service
+
+        await push_service.dispatch_push(
+            fcm_token=current_user.fcm_token,
+            alert_id=str(alert.id),
+            severity=alert.severity,
+            title=alert.title,
+            message=alert.message,
+        )
+    except Exception as exc:  # pragma: no cover — push failures never bubble
+        logger.warning("__test alert: push dispatch failed — {}", exc)
+
     return alert
 
 

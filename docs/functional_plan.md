@@ -33,7 +33,7 @@ When a flow comes online, tick its box in §1 and add a one-line "verified via" 
 | F6 | Alert delivery (WS → UI) | ⚠️ partial | `/ws/alerts` + `useAlerts` wired; email + push dispatchers exist; end-to-end unverified; needs FCM token flow. |
 | F7 | Chat Q&A (text, memory-grounded) | ✅ works | Verified in Phase 4 tests. |
 | F8 | Proactive Notification Agent (new-capture trigger) | ✅ works | W7 — `proactive_agent.on_new_capture` fires after memory arm, emits Notification + WS + push. Location-change trigger deferred. |
-| F9 | FCM registration + push delivery | ❌ missing | `users.fcm_token` column exists; no register endpoint; no client flow. |
+| F9 | FCM registration + push delivery | ⚠️ wired, not delivery-verified | W8 — `/api/v1/auth/fcm-token` (POST/DELETE) + `frontend/lib/push.ts` + FCM service worker all in place; `alert_node` / `proactive_agent` dispatch runs end-to-end; real push delivery requires a provisioned Firebase project + VAPID key (not yet set up). |
 | F10 | Timeline + Memory detail UI | ⚠️ to verify | Likely works (powered by working endpoints); not exercised in a browser. |
 | F11 | Privacy zones + quiet hours | ⚠️ to verify | CRUD endpoints present; triage enforcement path exists; unverified. |
 | F12 | Live voice (Gemini Live) | ⏸ deferred | SDK path blocked. Fallback: text chat over `/ws/live`. |
@@ -277,32 +277,54 @@ pipeline finishes Memory write
 
 ### F9 — FCM registration + push delivery
 
-**User-visible outcome:** phone receives push notifications for alerts and proactive notifications.
+**User-visible outcome:** phone/browser receives push notifications for alerts and proactive notifications.
 
-**Designed chain:**
+**Designed chain (as implemented in W8):**
 ```
-Client login success (AuthContext)
-  → request Notification permission (web) or FCM permission (Expo push)
-  → grab FCM token
-  → api.registerFcmToken(token)
-  → PATCH/POST /api/v1/auth/fcm-token → users.fcm_token = token
+AuthContext.login
+  → (fire-and-forget) lib/push.registerPushToken
+      web:
+        requestPushPermission()  // Notification.requestPermission
+        readWebConfig()          // EXPO_PUBLIC_FIREBASE_*
+        dyn import firebase/app + firebase/messaging
+        navigator.serviceWorker.register("/firebase-messaging-sw.js")
+        getToken(messaging, {vapidKey, serviceWorkerRegistration})
+      native:
+        dyn import expo-notifications
+        requestPermissionsAsync()
+        getDevicePushTokenAsync()
+  → api.registerFcmToken(token, platform)
+     → POST /api/v1/auth/fcm-token  → users.fcm_token = token
 
-Alert/notification dispatch
-  → push_service reads users.fcm_token; firebase_admin.messaging.send(...)
+AuthContext.logout
+  → (fire-and-forget) lib/push.unregisterPushToken
+      DELETE /api/v1/auth/fcm-token → users.fcm_token = NULL
+      deleteToken(getMessaging())  (web only)
+
+Alert / notification dispatch (alert_node, proactive_agent, __test)
+  → push_service.dispatch_push(user.fcm_token, ...)
+      _init_firebase() — cert from settings.firebase_credentials
+      firebase_admin.messaging.send(message)
+      missing creds / token → logs "push disabled" and returns False
 ```
 
 **Break points today:**
-- No endpoint to register token.
-- No client-side permission flow beyond onboarding notification ask.
+- Real delivery requires a provisioned Firebase project. The user must
+  create the project, register a Web app, enable Cloud Messaging,
+  download the Admin SDK service-account JSON, generate a VAPID key,
+  fill `EXPO_PUBLIC_FIREBASE_*` in `frontend/.env`, copy the same six
+  values into `frontend/public/firebase-config.js`, and set
+  `FIREBASE_CREDENTIALS` on the backend. Wiring is in place; the
+  dispatch path was verified by observing the `push_service` log line
+  fire on `POST /alerts/__test`.
 
-**Fix action:**
-1. Backend: new route `POST /api/v1/auth/fcm-token` in `auth/router.py`.
-2. Client: after successful login, call `registerForPushNotifications()` (web: Firebase JS SDK `getMessaging` / `getToken`; native: Expo `registerForPushNotificationsAsync`). Store and POST the token.
-3. Config: ship `GOOGLE_APPLICATION_CREDENTIALS` mapping for firebase-admin (already in compose).
+**Multi-device (deferred):** `users.fcm_token` is a single column. A
+later `user_fcm_tokens` table would fan out pushes to every registered
+device; out of scope for W8.
 
 **Reference:**
-- `ThirdEye/backend/services/*` — any FCM wiring? Verify.
-- Expo notifications docs (standard path).
+- Firebase Web SDK docs — `getToken` + service-worker pattern.
+- Expo Notifications docs — `getDevicePushTokenAsync`.
 
 ---
 
@@ -371,7 +393,16 @@ Each line is a single PR-sized commit on `functional`. Tick as done.
   - Verified end-to-end: test client logs in → opens `/ws/alerts` subscriber → `session_start` + one audio chunk (`test_audio.wav`) + `session_stop` on `/ws/capture` → within ~30 s a new `Memory` lands (tier=2, 334-char summary), Claude drafts `"You have a meeting with Alice tomorrow at 3 PM about the quarterly budget review"`, a `Notification` row is inserted with `memory_ids=[new, similar-1]`, and a `{type:"notification"}` frame arrives on `/ws/alerts`. Backend log confirms `proactive_agent: emitted notification=... action_items=0 similar=1 pushed=False`. `tsc --noEmit` clean.
   - Known quirk (deferred, like W5's): v1 has no memory-level "user dismissed" flag, so action-item collection pulls every action_item entity in the last 30 d instead of only the unresolved ones. Fine for now; tightens once F10 surfaces a dismiss affordance.
   - **Browser verification step** for the user: `cd frontend && NODE_OPTIONS="--max-old-space-size=6144" npx expo start --web`, log in, open the Alerts tab, then press Go Live + speak a follow-up to a previous memory (e.g. "reminder to email Alice tomorrow"). Within ~30 s a small blue nudge card should appear above the filter tabs without a refresh. Backend logs show the matching `proactive_agent: emitted notification=...` line.
-- [ ] **W8** — FCM: register-token endpoint + client-side permission + token push path. End-to-end push delivery test.
+- [x] **W8** — FCM registration + push delivery wiring. ⚠️ wired, delivery not verified (no real Firebase project yet).
+  - Backend: `POST /api/v1/auth/fcm-token` (writes `users.fcm_token`) + `DELETE /api/v1/auth/fcm-token` (clears it) in `backend/services/auth/router.py`, both behind `get_current_active_user`. Token prefix (first 12 chars only) is logged at INFO on register + clear. New `FcmTokenRegister` pydantic schema in `backend/schemas/auth.py` with `Literal["web","ios","android"]` platform.
+  - Dev hook: `POST /api/v1/alerts/__test` now also calls `push_service.dispatch_push` after broadcasting, so the synthetic alert exercises the full alert_node fan-out. Failures never raise — missing creds or missing token no-op cleanly per `push_service`'s existing posture.
+  - Frontend: new `frontend/lib/push.ts` with four exports (`requestPushPermission`, `getPushToken`, `registerPushToken`, `unregisterPushToken`). Platform-split: web dynamically imports `firebase/app` + `firebase/messaging` via indirected specifiers (so native Metro doesn't try to resolve them), registers `/firebase-messaging-sw.js`, calls `getToken({vapidKey, serviceWorkerRegistration})`; native dynamically imports `expo-notifications` and uses `getDevicePushTokenAsync()`. If any required `EXPO_PUBLIC_FIREBASE_*` is missing the web path logs `[push] web config incomplete, skipping` and returns null — no throws.
+  - `frontend/contexts/AuthContext.tsx`: `void registerPushToken()` after successful login (fire-and-forget — does not block the login UX); `void unregisterPushToken()` on logout (also clears the server-side token via DELETE and `deleteToken()`s Firebase Messaging on web).
+  - `frontend/lib/api.ts`: `registerFcmToken(token, platform)` + `unregisterFcmToken()` helpers.
+  - `frontend/public/firebase-messaging-sw.js` — background-message service worker that loads a companion `firebase-config.js` (also in `public/`) which holds `self.__FIREBASE_CONFIG__`. Empty config → SW installs cleanly and does nothing, mirroring the backend's "push disabled" posture. User copies their web SDK config into `firebase-config.js` manually.
+  - Env: `.env.example` gains `EXPO_PUBLIC_FIREBASE_API_KEY / AUTH_DOMAIN / PROJECT_ID / STORAGE_BUCKET / MESSAGING_SENDER_ID / APP_ID / VAPID_KEY`. Backend `FIREBASE_CREDENTIALS` already existed.
+  - Verified with `tmp_w8_test.py` (since deleted): login → `POST /auth/fcm-token` returns `{ok:true}`; `SELECT fcm_token FROM users …` confirms the write; `POST /alerts/__test` triggers `push_service: FIREBASE_CREDENTIALS not configured — push disabled` in backend logs (proves the dispatch path was reached); `DELETE /auth/fcm-token` returns 204 and the column is NULL again. `npx tsc --noEmit` clean. Real push delivery is explicitly out of scope — needs a provisioned Firebase project + real client token from a real browser/device (see §4 for provisioning steps).
+  - Known limitation (deferred): `users.fcm_token` is a single column, so re-login on a new device overwrites the previous token. Multi-device push will need a `user_fcm_tokens` table (out of scope).
 - [ ] **W9** — frontend: add a `LocalCameraPreview` component to Chat/Live so the user sees their own camera while live.
 - [ ] **W10** — verification sweep: Timeline, Memory detail, Privacy zones, Quiet hours. Any gaps → patch.
 - [ ] **W11** — README + deploy-run instructions update. Final commit.
