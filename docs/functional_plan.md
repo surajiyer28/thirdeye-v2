@@ -1,0 +1,396 @@
+# Third Eye V2 — Functional Hardening Plan
+
+**Status:** Active. Living document — update as flows come online.
+**Branch:** `functional` (baseline on `main`, rollback target is commit `66513b7`).
+**Last updated:** 2026-04-23.
+
+---
+
+## How to use this doc (for future sessions)
+
+Read in this order:
+1. **Status at a glance** — what's green, what isn't.
+2. **Design decisions** — the non-obvious choices already locked.
+3. **Flow sections** — each user-visible flow traced end-to-end with break points and fix actions. **Do not solve service-by-service — follow the flow.**
+4. **Work queue** — the ordered next-commit list.
+5. **Reference repo cheat sheet** — where to copy from before writing new code.
+
+Before writing anything new, check the reference cheat sheet (§6). The two reference repos (`ThirdEye/` for monitoring/camera worker/vision/reasoning, `recall-ai/` for capture pipeline and mobile/web capture hooks) already solve most of these problems — this project is about combining them correctly, not re-inventing.
+
+When a flow comes online, tick its box in §1 and add a one-line "verified via" note referencing the test method used.
+
+---
+
+## 1. Status at a glance
+
+| # | Flow | Status | One-line |
+|---|---|---|---|
+| F1 | Auth (signup → verify → login → JWT) | ✅ works | Verified in Phase 1 tests. |
+| F2 | Source registration (CRUD) | ✅ works | Verified in Phase 1 tests. |
+| F3 | Go Live → client captures camera + mic + pushes stream | ❌ broken | No client capture code. Core blocker — everything downstream fails because of this. |
+| F4 | Passive capture → Memory (RecallAI arm) | ❌ blocked by F3 | `/capture/upload/*` works via curl; triage runs; no client hook. |
+| F5 | Monitoring → vision analysis → alert (ThirdEye arm) | ❌ blocked by F3 | `monitoring_graph` + `camera_service` wired, but no frames ever arrive. |
+| F6 | Alert delivery (WS → UI) | ⚠️ partial | `/ws/alerts` + `useAlerts` wired; email + push dispatchers exist; end-to-end unverified; needs FCM token flow. |
+| F7 | Chat Q&A (text, memory-grounded) | ✅ works | Verified in Phase 4 tests. |
+| F8 | Proactive Notification Agent (new-capture trigger) | ❌ not built | Plan §7.7 — no code exists. Location-change trigger deferred. |
+| F9 | FCM registration + push delivery | ❌ missing | `users.fcm_token` column exists; no register endpoint; no client flow. |
+| F10 | Timeline + Memory detail UI | ⚠️ to verify | Likely works (powered by working endpoints); not exercised in a browser. |
+| F11 | Privacy zones + quiet hours | ⚠️ to verify | CRUD endpoints present; triage enforcement path exists; unverified. |
+| F12 | Live voice (Gemini Live) | ⏸ deferred | SDK path blocked. Fallback: text chat over `/ws/live`. |
+| F13 | Email notifications (Resend) | ⏸ deferred | No `RESEND_API_KEY`. Wrap existing `email_service` calls in a feature gate. |
+
+---
+
+## 2. Design decisions (locked)
+
+These are the non-negotiables that inform every flow below.
+
+1. **Git.** `main` = baseline snapshot (`66513b7`). All work happens on `functional`. Roll back: `git checkout main`.
+2. **Transport for client capture.** One dedicated WebSocket `/ws/capture`. JSON envelopes with:
+   - `{type:"video_frame", data:<base64 jpeg>, ts:<iso>, source_id}`
+   - `{type:"audio_chunk", data:<base64 webm/opus>, duration_ms, ts, source_id}`
+   - `{type:"session_start"|"session_stop", source_id}`
+   Binary is fine later; JSON first for debuggability.
+3. **Stream fan-out.** One inbound stream feeds two arms on the backend:
+   - **Memory arm** (RecallAI-style): audio chunk → triage graph → pipeline → Memory row. Frames from the same window attached as `image_refs`.
+   - **Monitoring arm** (ThirdEye-style): every frame → for each active task in scope → `monitoring_graph` → maybe alert.
+4. **Cadence defaults** (tunable via settings):
+   - Video frame every **3 s**.
+   - Audio chunk every **10 s** (webm/opus, ~16 kbps target).
+   - VAD gate on the audio chunk: skip if RMS below threshold so we don't burn Whisper on silence.
+5. **Session lifecycle.** One `CaptureSession` per Go Live press → Stop press. Each audio chunk within that session produces zero or one `Memory` row (tier-3 = zero). Frames within the audio window are attached to the resulting Memory as `image_refs`.
+6. **Triage.** LangGraph (`backend/agents/triage_graph.py` already scaffolded). Claude reasoning decides tier 1/2/3 for each audio chunk. Frame-only segments with no co-occurring audio go through a lightweight "scene change" triage path.
+7. **Monitoring cost control.** Fixed 3 s FPS, but monitoring_graph invokes vision_node only if the frame differs meaningfully from the previous (pixel-diff threshold OR last-N-frame hash). Alert cooldown per task already in place.
+8. **Docker stays.** Backend runs in docker-compose. Frontend runs in `npm run web` on host for now (no containerisation this round).
+9. **Push delivery.** Firebase FCM only. Email path stays in the code but gated by `settings.resend_api_key`; when absent, the dispatcher no-ops.
+10. **NER is in.** Without it, graph-search is permanently dead. spaCy + rapidfuzz already installed; the issue is the pipeline isn't writing entities to the table. Investigate as part of F4.
+11. **Reference-first rule.** Before writing any new code, check §6 for which reference repo already has it. Port + adapt; don't rewrite.
+
+---
+
+## 3. Flow traces (end-to-end)
+
+Each flow lists: the user-visible action, the call chain as designed, where it's broken today, and the concrete fix action.
+
+### F3 — Go Live: client captures camera + mic and pushes to backend
+
+**User action:** opens app → presses **Go Live** on Chat tab.
+
+**Designed chain:**
+```
+chat.tsx onToggleLive
+  → useLive.startSession
+    → [NEW] open getUserMedia stream (web) or expo-camera/audio (native)
+    → [NEW] open WSClient("capture")
+    → [NEW] useMediaRecorder audio chunks every 10 s → ws.send({type:"audio_chunk"})
+    → [NEW] requestAnimationFrame loop + canvas snapshot every 3 s → ws.send({type:"video_frame"})
+    → (existing) open WSClient("feed")    // to receive back analysis narrations
+    → (existing) open WSClient("live")    // for text fallback chat
+    → api.startSource(id) only for sources whose stream_url is set (webcams/ip cams)
+```
+
+**Backend chain (new):**
+```
+/ws/capture handshake (JWT)
+  → CaptureSessionManager.open(user_id, source_id)   // new; creates one CaptureSession row
+  → per audio_chunk → CaptureSessionManager.on_audio_chunk
+      → decode → VAD → if voiced: persist chunk to disk + enqueue memory job
+      → triage_graph.invoke
+      → if tier 1/2: pipeline.process_audio + attach recent frames as image_refs
+      → proactive_agent.on_new_capture (F8)
+  → per video_frame → CaptureSessionManager.on_video_frame
+      → write StreamState in Redis
+      → broadcast to /ws/feed
+      → for each active monitoring task in scope → monitoring_graph (F5)
+```
+
+**Break points today:**
+- Frontend never calls `getUserMedia` outside onboarding. `useLive.startSession` only calls `api.startSource(id)` on every registered source, which 400s for phone sources and silently fails for webcams inside docker.
+- `/ws/capture` endpoint doesn't exist.
+- `CaptureSessionManager` coordinator doesn't exist (current capture logic is file-upload oriented).
+
+**Fix action (ordered):**
+1. Port `recall-ai/mobile/hooks/useMediaRecorder.ts` → `frontend/hooks/useMediaRecorder.ts`.
+2. Port `recall-ai/mobile/hooks/useWebCamera.ts` → `frontend/hooks/useWebCamera.ts`.
+3. New `frontend/hooks/useCaptureStream.ts` — opens `WSClient("capture")`, owns mediaRecorder + frame-grab loop, exposes `start/stop`. Uses existing `frontend/lib/websocket.ts`.
+4. New `frontend/components/ui/LocalCameraPreview.tsx` — shows the user's own camera in Chat/Live while live.
+5. Backend: `backend/services/capture/capture_ws.py` — `/ws/capture` with JWT auth mirroring `/ws/alerts`. Coordinator pattern.
+6. Wire `useLive.startSession` to additionally start `useCaptureStream` when the user has a phone/glasses source OR no source with `stream_url`.
+
+**Reference:**
+- `recall-ai/mobile/hooks/useMediaRecorder.ts` — full web MediaRecorder with chunkIntervalMs + onChunk callback. 111 lines; port verbatim.
+- `recall-ai/mobile/hooks/useWebCamera.ts` — getUserMedia setup for web. 63 lines; port verbatim.
+- `recall-ai/mobile/app/live-camera.tsx` — the full "capture frame every N seconds, send to backend" web flow; 594 lines; extract the core frame-grab loop.
+
+---
+
+### F4 — Passive capture → Memory (RecallAI arm)
+
+**User-visible outcome:** after speaking something meaningful, within ~15 s a Memory row appears in Timeline with transcript + summary + entities.
+
+**Designed chain:**
+```
+/ws/capture audio_chunk
+  → CaptureSessionManager.on_audio_chunk (F3 coordinator)
+    → decode base64 → write .webm to uploads/audio/{session_id}/{ts}.webm
+    → VAD (simple RMS threshold): skip if silent
+    → triage_graph.invoke(audio_chunk, frames_in_window)
+        node 1: ContextGateNode   (active monitoring task match → Tier 1)
+        node 2: DedupNode         (Redis dedup_cache check)
+        node 3: TriageClassifierNode  (Claude haiku reasoning → tier score)
+        node 4: SpecificityCheckNode  (action-item specificity check)
+        node 5: RouteNode         (tier → pipeline_stages)
+    → if tier ∈ {1,2}: pipeline.process_audio
+        Whisper → transcript
+        NER → entities table + entity_relationships
+        Summarise (Claude) → memory.summary
+        Embed (Vertex MME2) → ChromaDB (user_id scoped)
+    → if tier == 1: attach image_refs from FrameBuffer(source_id, window)
+    → mark Memory row tier, commit
+    → emit proactive_agent.on_new_capture (F8)
+```
+
+**Break points today:**
+- No client sends audio chunks (F3).
+- `NER` stage runs but `entities` rows are not visible in API responses — need to verify: (a) does `extract_entities` return anything for the short test transcripts? (b) does `store_entities` commit properly? (c) does memory→entities eager-load work in the response serializer?
+- Triage graph is scaffolded (`backend/agents/triage_graph.py`) — need to verify it actually drives Claude reasoning, not a stub.
+
+**Fix action:**
+1. Build `CaptureSessionManager` in `backend/services/capture/capture_session_manager.py`. Holds per-session FrameBuffer (last N frames + timestamps) keyed by source_id. Exposes `on_audio_chunk`, `on_video_frame`.
+2. Port `recall-ai/recallai/app/services/processing/pipeline.py::process_audio` into `backend/services/capture/pipeline.py` if not already there; call path: triage → pipeline → Memory.
+3. Audit `backend/agents/triage_graph.py` — if nodes are stubs, implement them per plan §7.2 using Claude haiku (`claude-haiku-4-5-20251001`) for the classifier node.
+4. Verify NER: write a one-off script that calls `extract_entities` on a known transcript (e.g. "I met Alice at Starbucks on Tuesday") and confirms the row count in `entities`. Fix whatever's broken. Make sure memory detail endpoint eager-loads `entities`.
+5. Attach `image_refs` in the pipeline: after Memory is created, call `FrameBuffer.snapshot(session_id, window_s=audio_duration)` and set `memory.image_refs = [{...}]`.
+
+**Reference:**
+- `recall-ai/recallai/app/services/processing/pipeline.py` — canonical audio pipeline. Already partially copied; re-audit.
+- `recall-ai/recallai/app/services/processing/ner_service.py` — spaCy+rapidfuzz entity resolution.
+- V2 plan §7.2 + §13 — triage criteria.
+
+---
+
+### F5 — Monitoring: frame → vision analysis → alert (ThirdEye arm)
+
+**User-visible outcome:** with task "alert me if you see a person" active, holding a phone up to a person within 3–6 s produces an Alert card (WS) + push notification.
+
+**Designed chain:**
+```
+/ws/capture video_frame
+  → CaptureSessionManager.on_video_frame
+    → write Redis StreamState
+    → broadcast /ws/feed live_feed_update
+    → for each active task in scope for this source:
+        monitoring_graph.invoke(task, frame)
+          node: LoadTaskNode (alert cooldown check)
+          node: FrameDispatchNode (route to subgraph by task_type)
+          subgraph:
+            VisionNode (Gemini flash — keep ThirdEye prompts verbatim)
+            [state_change] BaselineNode + ReasoningNode (Claude haiku)
+            [cross_camera] MultiSourceNode + MergeHistoryNode + ReasoningNode
+          node: AlertNode
+            → create Alert row
+            → ws_broadcast /ws/alerts
+            → push_service.dispatch_push (F9)
+            → email_service.dispatch (gated by resend_api_key)
+            → set Redis alert_cooldown:{task_id}
+            → update task.last_alerted_at, trigger_count
+```
+
+**Break points today:**
+- No frames arrive (F3).
+- `camera_service._camera_worker` is written for OpenCV-sourced frames inside the container. For client-pushed frames we skip the worker entirely and call `monitoring_graph` from the `/ws/capture` handler directly (via `CaptureSessionManager`).
+- Cost risk: every frame × every active task invokes Gemini. Add a same-frame-different-tasks optimisation (one vision call per frame, share analysis across tasks) — ThirdEye's vision_agent already outputs a structured dict we can reuse.
+
+**Fix action:**
+1. In `CaptureSessionManager.on_video_frame`, invoke `monitoring_graph` for each active task. Cache vision analysis per (source_id, frame_hash) in Redis TTL=60s so co-active tasks on the same frame share the Gemini call.
+2. Validate `monitoring_graph` end-to-end: feed it a known-person frame (port a canned JPEG), confirm an Alert row is written.
+3. Leave `camera_service._camera_worker` in place for the RTSP/webcam-url case, but don't depend on it for the primary flow.
+
+**Reference:**
+- `ThirdEye/backend/agents/vision_agent.py` — prompts verbatim; already ported to `backend/agents/nodes/vision_node.py`. Verify it runs.
+- `ThirdEye/backend/agents/reasoning_agent.py` — Claude prompts for temporal progression; ported to `reasoning_node.py`. Confirm per-source scoping works.
+- `ThirdEye/backend/main.py::_camera_worker` — sample-per-second pattern.
+
+---
+
+### F6 — Alert delivery: WS to UI + push + (optional) email
+
+**User-visible outcome:** the Alerts screen shows a new card with frame thumbnail + "person detected" message within ~1 s of the alert firing; phone buzzes.
+
+**Designed chain:**
+```
+AlertNode (F5)
+  → DB insert alerts row
+  → ws_broadcast(user_id, "alerts", {type:"alert", alert:{...}})
+      useAlerts in the browser receives it → prepends card
+  → push_service.dispatch_push(user_id, alert)
+      → load users.fcm_token; skip if null
+      → firebase_admin.messaging.send(...)
+  → email_service.send_alert   ← gated by settings.resend_api_key
+```
+
+**Break points today:**
+- No alerts are ever produced (F5 blocked).
+- FCM token never gets registered on the user (F9).
+- `useAlerts` is wired to `/ws/alerts` — confirmed. Just needs upstream alerts.
+
+**Fix action:**
+1. Unblock via F5.
+2. Add a synthetic-alert dev endpoint `POST /api/v1/alerts/__test` that inserts a fake alert + broadcasts it — we use this to verify the frontend card + push delivery without needing real vision.
+3. Verify `AlertCard` renders `frame_base64` correctly when present.
+
+**Reference:**
+- `ThirdEye/backend/services/alerts/` — has a similar notification dispatch pattern; compare if dispatcher design needs updating.
+
+---
+
+### F8 — Proactive Notification Agent (new-capture trigger)
+
+**User-visible outcome:** after uploading an audio note "remind me to email Alice about the budget", within a minute the Notifications bell ticks with a connected-memory or upcoming-action-item message. (Location-change trigger is deferred.)
+
+**Designed chain:**
+```
+pipeline finishes Memory write
+  → proactive_agent.on_new_capture(user_id, memory_id)
+      fetch_pending_action_items(user_id, within_hours=24)
+      fetch_similar_memories(user_id, memory.summary, top_k=5)
+      if either non-empty:
+        Claude haiku → short notification string
+        insert Notification row
+        ws_broadcast(user_id, "notifications", {type:"notification", ...})
+        push_service.dispatch_push(...)
+```
+
+**Break points today:**
+- Module doesn't exist. No triggers fire.
+
+**Fix action:**
+1. New `backend/services/notification/proactive_agent.py` with `on_new_capture(user_id, memory_id)`.
+2. Hook it into `pipeline.process_audio` at the end (fire-and-forget background task; don't block the pipeline).
+3. Frontend: already consumes `Notification` rows via `useAlerts` (or a new `useNotifications` — to decide). Confirm wiring.
+
+**Reference:**
+- V2 plan §7.7 (pseudocode).
+- `recall-ai/RecallAI_Reference.md` — design notes for the proactive agent.
+
+---
+
+### F9 — FCM registration + push delivery
+
+**User-visible outcome:** phone receives push notifications for alerts and proactive notifications.
+
+**Designed chain:**
+```
+Client login success (AuthContext)
+  → request Notification permission (web) or FCM permission (Expo push)
+  → grab FCM token
+  → api.registerFcmToken(token)
+  → PATCH/POST /api/v1/auth/fcm-token → users.fcm_token = token
+
+Alert/notification dispatch
+  → push_service reads users.fcm_token; firebase_admin.messaging.send(...)
+```
+
+**Break points today:**
+- No endpoint to register token.
+- No client-side permission flow beyond onboarding notification ask.
+
+**Fix action:**
+1. Backend: new route `POST /api/v1/auth/fcm-token` in `auth/router.py`.
+2. Client: after successful login, call `registerForPushNotifications()` (web: Firebase JS SDK `getMessaging` / `getToken`; native: Expo `registerForPushNotificationsAsync`). Store and POST the token.
+3. Config: ship `GOOGLE_APPLICATION_CREDENTIALS` mapping for firebase-admin (already in compose).
+
+**Reference:**
+- `ThirdEye/backend/services/*` — any FCM wiring? Verify.
+- Expo notifications docs (standard path).
+
+---
+
+### F10–F11 — Timeline, Memory detail, Privacy
+
+Low-risk flows that should already work end-to-end once F4 is flowing. Verification step only:
+- Timeline screen calls `GET /timeline` — confirm it groups by date and shows the day's memories.
+- Memory detail: open a memory card → see transcript, summary, entities, image_refs.
+- Privacy zones + quiet hours: add one, then upload an audio with a matching GPS; confirm the capture is discarded at the triage ContextGate.
+
+---
+
+## 4. Work queue (ordered)
+
+Each line is a single PR-sized commit on `functional`. Tick as done.
+
+- [ ] **W1** — baseline snapshot on `main`, switch to `functional`. ✅ done (`66513b7`).
+- [ ] **W2** — backend: new `/ws/capture` WebSocket + `CaptureSessionManager` skeleton (open/close + per-message dispatch + frame buffer). No pipeline yet.
+- [ ] **W3** — frontend: port `useMediaRecorder` + `useWebCamera` from recall-ai. New `useCaptureStream`. Hook into `useLive.startSession`. Verify frames + audio chunks land at backend WS (backend just logs).
+- [ ] **W4** — backend: wire audio_chunk → triage_graph → pipeline → Memory. Confirm the frame-less case (audio only) creates memories. Fix NER visibility on memory-detail response.
+- [ ] **W5** — backend: wire video_frame → monitoring_graph invocation. Add vision-result caching per frame_hash. Confirm Alert rows get created.
+- [ ] **W6** — frontend: verify `/ws/alerts` → Alerts screen flows end-to-end with the synthetic-alert `__test` endpoint (+ real alerts).
+- [ ] **W7** — backend: `proactive_agent.on_new_capture` + hook into pipeline. Frontend surface.
+- [ ] **W8** — FCM: register-token endpoint + client-side permission + token push path. End-to-end push delivery test.
+- [ ] **W9** — frontend: add a `LocalCameraPreview` component to Chat/Live so the user sees their own camera while live.
+- [ ] **W10** — verification sweep: Timeline, Memory detail, Privacy zones, Quiet hours. Any gaps → patch.
+- [ ] **W11** — README + deploy-run instructions update. Final commit.
+
+Commit protocol: each Wn is one commit on `functional` with a message following the existing repo style (subject < 72, one-paragraph body explaining why, `Co-Authored-By: Claude Opus 4.7`). Push is not required unless the user asks.
+
+---
+
+## 5. Test matrix
+
+What to verify at the end of each W step. The user allowed browser tests.
+
+| Step | Test | Pass criteria |
+|---|---|---|
+| W2 | `wscat -c "ws://localhost:8080/ws/capture?token=$JWT"` → send JSON frame | server echoes ack, no 4xx |
+| W3 | Open Expo web → log in → Go Live | backend logs show audio_chunk + video_frame messages arriving at ~10s / ~3s |
+| W4 | W3 + speak into mic for 10s | `GET /memories` shows new memory with transcript + summary + entities populated |
+| W5 | W3 + hold phone at a person + active "see a person" task | `GET /alerts` shows new alert within 6s |
+| W6 | curl `POST /alerts/__test` while Alerts screen is open | card appears in UI without refresh |
+| W7 | W4 + pre-existing action-item memory | a notification appears in the bell within 30s |
+| W8 | allow notifications in browser, Go Live → trigger an alert | browser/phone receives system notification |
+| W10 | Timeline shows today's memories; Memory detail shows entities | visual pass |
+
+---
+
+## 6. Reference repo cheat sheet
+
+Before writing anything below, check these first. The path is "what we need" → "where it already exists".
+
+| Need | ThirdEye ref | recall-ai ref | V2 status |
+|---|---|---|---|
+| Browser MediaRecorder for audio+video | — | `mobile/hooks/useMediaRecorder.ts` | to port |
+| Web camera getUserMedia setup | — | `mobile/hooks/useWebCamera.ts` | to port |
+| Frame-grab loop + upload pattern | — | `mobile/app/live-camera.tsx` | to port (extract core) |
+| Live-audio recording UX | — | `mobile/app/live-audio.tsx` | reference only |
+| Capture pipeline (Whisper→NER→summary→embed) | — | `recallai/app/services/processing/pipeline.py` | ported to V2; re-audit NER visibility |
+| NER service (spaCy+rapidfuzz) | — | `recallai/app/services/processing/ner_service.py` | ported |
+| Hybrid search (vector+graph+temporal) | — | `recallai/app/services/retrieval/hybrid_search.py` | ported |
+| Vision agent prompts (Gemini flash) | `backend/agents/vision_agent.py` | — | ported to `vision_node.py` |
+| Reasoning agent (Claude temporal) | `backend/agents/reasoning_agent.py` | — | ported to `reasoning_node.py`; verify per-source scoping |
+| Command agent (NL → task parse) | `backend/agents/command_agent.py` | — | ported to `command_node.py`; works |
+| Camera worker loop (per-frame FPS) | `backend/services/camera_service.py` + `main.py::_camera_worker` | — | ported to `camera_service.py`; used only for RTSP sources in V2 |
+| WebSocket manager (user-scoped) | `backend/api/websocket.py` | — | ported to `shared/websocket_manager.py` |
+| Alert email template | `backend/services/email_service.py` | — | ported; gated |
+| Conversation chat + RRF answer gen | — | `recallai/app/api/v1/endpoints/chat.py` + `answer_generator.py` | ported; works |
+| Proactive-notification design notes | — | `RecallAI_Reference.md` | use as spec for F8 |
+
+---
+
+## 7. Deferred (do not build this round)
+
+- Gemini Live voice (F12) — SDK blocks API-key Live path; Vertex Live blocked by GCP project policy.
+- Email delivery (F13) — no RESEND_API_KEY yet. Wrap in feature gate.
+- Proactive location-change and calendar-overlap triggers — only `new_capture_complete` is in scope this round.
+- Smart glasses capture path.
+- Kubernetes / Cloud Run deployment steps.
+- PII redaction pipeline.
+- Dark mode.
+
+---
+
+## 8. Open questions (none blocking, escalate if they come up)
+
+None right now. If any arise during a W step, add them here with the W step that surfaced them.
+
+---
+*This plan is the source of truth for the functional-hardening effort. Update it in the same commit as the work it tracks.*
