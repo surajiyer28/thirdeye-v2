@@ -19,7 +19,11 @@ from backend.models.memory import Memory
 from backend.models.processing_queue import ProcessingQueueJob
 
 VALID_TRANSITIONS = {
-    "recording": {"processing", "failed"},
+    # Streaming design (V2): per-chunk pipeline work happens during recording,
+    # so Stop Live goes straight to 'stored'. The 'processing' intermediate
+    # stays valid for the upload-file endpoints which do the work after the
+    # session closes.
+    "recording": {"processing", "stored", "failed"},
     "processing": {"stored", "failed"},
     "stored": set(),
     "failed": {"processing"},

@@ -319,8 +319,13 @@ Low-risk flows that should already work end-to-end once F4 is flowing. Verificat
 
 Each line is a single PR-sized commit on `functional`. Tick as done.
 
-- [ ] **W1** — baseline snapshot on `main`, switch to `functional`. ✅ done (`66513b7`).
-- [ ] **W2** — backend: new `/ws/capture` WebSocket + `CaptureSessionManager` skeleton (open/close + per-message dispatch + frame buffer). No pipeline yet.
+- [x] **W1** — baseline snapshot on `main`, switch to `functional`. ✅ done (`66513b7`).
+- [x] **W2** — backend: new `/ws/capture` WebSocket + `CaptureSessionManager` skeleton (open/close + per-message dispatch + frame buffer). No pipeline yet. ✅ done.
+  - New `backend/services/capture/capture_session_manager.py` — per-user `CaptureContext` with FrameBuffer (last 30 s / 60 frames). `open_context`/`close_context`/`on_video_frame`/`on_audio_chunk`/`get_frames_in_window`.
+  - New `backend/services/capture/capture_ws.py` — `/ws/capture` handler. Routes `session_start`/`session_stop`/`video_frame`/`audio_chunk`/`ping`. Persists audio chunks to `uploads/audio/{session_id}/<ts>.<ext>`.
+  - `backend/main.py` — mounts `/ws/capture` via `app.add_api_websocket_route`.
+  - Minor: loosened `capture_service.VALID_TRANSITIONS` so `recording → stored` is legal (V2 streaming has no separate "processing" phase; pipeline work is per-chunk).
+  - Verified: signed-in client opens `/ws/capture`, gets `capture_ready`, pushes one video_frame + one audio_chunk, gets acks, sends `session_stop` → `session_closed`. DB `capture_sessions` row ends up `status=stored` with `ended_at`. Audio blob saved under `uploads/audio/{session_id}/`. Redis `stream:{source_id}` holds the last frame.
 - [ ] **W3** — frontend: port `useMediaRecorder` + `useWebCamera` from recall-ai. New `useCaptureStream`. Hook into `useLive.startSession`. Verify frames + audio chunks land at backend WS (backend just logs).
 - [ ] **W4** — backend: wire audio_chunk → triage_graph → pipeline → Memory. Confirm the frame-less case (audio only) creates memories. Fix NER visibility on memory-detail response.
 - [ ] **W5** — backend: wire video_frame → monitoring_graph invocation. Add vision-result caching per frame_hash. Confirm Alert rows get created.

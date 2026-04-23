@@ -23,6 +23,7 @@ from backend.services.notification.notification_router import router as notifica
 from backend.services.conversation.chat_router import router as chat_router
 from backend.services.conversation.live_router import router as live_router
 from backend.services.capture import camera_service
+from backend.services.capture.capture_ws import capture_ws_handler
 from backend.shared import websocket_manager
 from backend.shared.redis_client import close_redis, get_redis
 
@@ -109,6 +110,13 @@ def create_app() -> FastAPI:
                 await websocket.receive_text()
         except WebSocketDisconnect:
             websocket_manager.disconnect(websocket)
+
+    # /ws/capture — client-driven live capture stream. Ingests video_frame +
+    # audio_chunk messages from the phone/web client and fans them out to the
+    # memory arm (RecallAI-style) and monitoring arm (ThirdEye-style). See
+    # backend/services/capture/capture_ws.py and
+    # backend/services/capture/capture_session_manager.py.
+    app.add_api_websocket_route("/ws/capture", capture_ws_handler)
 
     return app
 
