@@ -345,7 +345,14 @@ Each line is a single PR-sized commit on `functional`. Tick as done.
   - Triage graph was already real (not a stub) — five nodes, heuristic classifier. Runs before the pipeline; privacy/duplicate paths short-circuit to discard + delete the audio file.
   - Dockerfile: added `python -m spacy download en_core_web_sm` so NER actually runs. Confirmed `Alice` → person, `tomorrow`/`3 in the afternoon` → date, etc.
   - Verified end-to-end: client pushes audio → 20s later a new Memory row lands with tier=2, transcript + summary populated, 4 entities stored, image_refs={count:2}. `GET /search?q=Alice` returns it via *both* vector and graph channels with confidence=high — which is the first time graph search has matched anything in this project.
-- [ ] **W5** — backend: wire video_frame → monitoring_graph invocation. Add vision-result caching per frame_hash. Confirm Alert rows get created.
+- [x] **W5** — backend: wire video_frame → monitoring_graph invocation. ✅ done.
+  - `capture_session_manager._monitoring_arm_worker` replaces the W2 stub. Fires as `asyncio.create_task` from `on_video_frame`; hard refs to pending tasks live on the `CaptureContext` so they aren't GC'd mid-flight.
+  - Cost control: per frame we gather all active task targets (e.g. "person or package"), call Gemini vision **once**, then pass the result as `shared_analysis` to each task's `run_monitoring_graph` invocation. `vision_node` short-circuits when `state['current_analysis']` is already populated.
+  - Frame-hash level cache in Redis (`vision_cache:{source_id}:{hash}`, TTL 30 s) so bursts of identical frames during stillness don't each hit Gemini.
+  - New arg on `run_monitoring_graph`: `shared_analysis` — plumbs the pre-computed vision dict into the initial `MonitoringState`.
+  - Dev-only `POST /api/v1/alerts/__test` lets us verify the `/ws/alerts` broadcast pipeline without real vision. DEBUG-gated; 404s in production.
+  - Verified end-to-end: client pushes 3 person-silhouette JPEGs → shared Gemini call returns `query_match=True, query_confidence=99` → all 3 active "alert me if you see a person" tasks fire Alerts (Alert rows inserted, broadcast over `/ws/alerts`, test client receives them in expected format). Email path short-circuits cleanly because Resend key is empty; push path no-ops because `users.fcm_token` is null.
+  - Known quirk (deferred): three active tasks with the same target fire three alerts for the same event. Each task has its own cooldown, which is per plan §7.3. A *same-user same-event* dedup across tasks could be added later — not a blocker.
 - [ ] **W6** — frontend: verify `/ws/alerts` → Alerts screen flows end-to-end with the synthetic-alert `__test` endpoint (+ real alerts).
 - [ ] **W7** — backend: `proactive_agent.on_new_capture` + hook into pipeline. Frontend surface.
 - [ ] **W8** — FCM: register-token endpoint + client-side permission + token push path. End-to-end push delivery test.

@@ -137,6 +137,47 @@ async def clear_all_alerts(
     await db.commit()
 
 
+# Dev-only: synthetic alert so the UI + WS plumbing can be exercised
+# without a real vision match. Guarded by DEBUG.
+@router.post("/api/v1/alerts/__test", response_model=AlertOut)
+async def create_test_alert(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+) -> Alert:
+    from backend.config import settings
+    from backend.shared.websocket_manager import broadcast_alert
+
+    if not settings.debug:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Not found"
+        )
+    alert = Alert(
+        user_id=current_user.id,
+        task_id=None,
+        source_id=None,
+        severity="INFO",
+        title="Synthetic test alert",
+        message="This is a synthetic alert for wiring verification.",
+        detected_objects=["test"],
+    )
+    db.add(alert)
+    await db.commit()
+    await db.refresh(alert)
+    await broadcast_alert(
+        current_user.id,
+        {
+            "id": alert.id,
+            "task_id": None,
+            "source_id": None,
+            "severity": alert.severity,
+            "title": alert.title,
+            "message": alert.message,
+            "created_at": alert.created_at.isoformat(),
+        },
+    )
+    return alert
+
+
 # ---------------------------------------------------------------------------
 # Proactive Notifications
 # ---------------------------------------------------------------------------

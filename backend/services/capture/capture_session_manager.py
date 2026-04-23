@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import json
 import os
 import uuid
@@ -42,7 +43,7 @@ from backend.database import async_session_factory
 from backend.models.capture_session import CaptureSession
 from backend.services.capture import capture_service
 from backend.shared.app_state import KEY_STREAM, TTL_STREAM, StreamState
-from backend.shared.redis_client import get_redis
+from backend.shared.redis_client import get_redis, get_state
 from backend.shared.websocket_manager import broadcast as ws_broadcast
 
 
@@ -565,11 +566,171 @@ async def _invoke_monitoring_arm_stub(
     frame_b64: str,
     ts: datetime,
 ) -> None:
-    # W5 will:
-    #   - look up active monitoring tasks whose scope includes source_id
-    #   - invoke monitoring_graph per task with this frame
-    #   - share vision-analysis across tasks via a per-frame cache
-    logger.debug(
-        "monitoring_arm[STUB] user={} source={} frame_len={}",
+    """Dispatch one frame through the monitoring graph for each active task.
+
+    Fire-and-forget so that /ws/capture acks stay fast. All heavy lifting
+    (Gemini vision, Claude reasoning, alert dispatch) runs here in the
+    background worker.
+    """
+    logger.info(
+        "monitoring_arm: dispatch user={} source={} frame_len={}",
         ctx.user_id, source_id, len(frame_b64),
     )
+    task = asyncio.create_task(
+        _monitoring_arm_worker(
+            user_id=ctx.user_id,
+            source_id=source_id,
+            frame_b64=frame_b64,
+            capabilities=_source_caps_hint(ctx, source_id),
+            ts=ts,
+        )
+    )
+    # Keep a reference so the task isn't garbage-collected mid-run.
+    ctx.buffers.setdefault("__pending", FrameBuffer(source_id="__pending"))
+    ctx._pending_tasks = getattr(ctx, "_pending_tasks", set())  # type: ignore[attr-defined]
+    ctx._pending_tasks.add(task)  # type: ignore[attr-defined]
+    task.add_done_callback(ctx._pending_tasks.discard)  # type: ignore[attr-defined]
+
+
+def _source_caps_hint(ctx: CaptureContext, source_id: str) -> dict:
+    """Best-effort capability dict for monitoring_graph.
+
+    The live browser source has audio + video + first-person POV; we don't
+    need DB access for the hint since monitoring_graph only reads has_video.
+    """
+    return {
+        "has_audio": True,
+        "has_video": True,
+        "is_mobile": False,
+        "is_wearable": False,
+        "pov": "first_person",
+        "fixed_location": None,
+    }
+
+
+async def _monitoring_arm_worker(
+    user_id: str,
+    source_id: str,
+    frame_b64: str,
+    capabilities: dict,
+    ts: datetime,
+) -> None:
+    """Run the monitoring graph for every active task covering this source.
+
+    Cost control (plan §2): call Gemini ONCE per frame and share the
+    analysis across all task graphs so N active tasks cost 1× Gemini,
+    not N×. Identical-frame deduplication happens at the outer layer
+    (we don't analyse if the same hash ran within the last 30s).
+    """
+    from backend.database import async_session_factory
+    from backend.services.capture.camera_service import (
+        _get_active_task_ids_for_source,
+    )
+    from backend.agents.monitoring_graph import run_monitoring_graph
+    from backend.agents.nodes.vision_node import vision_node
+    from backend.shared.app_state import MonitoringState
+
+    try:
+        task_ids = await _get_active_task_ids_for_source(user_id, source_id)
+        logger.info(
+            "monitoring_arm: worker started user={} source={} active_tasks={}",
+            user_id, source_id, len(task_ids),
+        )
+        if not task_ids:
+            return
+
+        # Gather target strings from each active task so the shared Gemini
+        # call knows what to look for. Without this the prompt is a generic
+        # scene analysis and query_match stays False.
+        from backend.shared.app_state import KEY_MONITORING_TASKS
+        raw_tasks_all = await get_state(KEY_MONITORING_TASKS, user_id) or {}
+        targets: list[str] = []
+        for tid in task_ids:
+            pt = (raw_tasks_all.get(tid) or {}).get("parsed_task") or {}
+            target = pt.get("target")
+            if target and target not in targets:
+                targets.append(target)
+        user_query_combined = " or ".join(targets) if targets else None
+
+        # -------- Frame-level dedup: skip if same hash analysed recently. --------
+        frame_hash = hashlib.sha256(frame_b64.encode()).hexdigest()[:16]
+        cache_key = f"vision_cache:{source_id}:{frame_hash}"
+        redis = get_redis()
+        cached = await redis.get(cache_key)
+        shared_analysis: dict | None = None
+        if cached:
+            try:
+                shared_analysis = json.loads(cached)
+            except Exception:
+                shared_analysis = None
+
+        # -------- One Gemini call for the frame, shared across tasks. --------
+        if shared_analysis is None:
+            try:
+                seed_state: MonitoringState = {  # type: ignore[typeddict-item]
+                    "task_id": "_shared_",
+                    "user_id": user_id,
+                    "source_id": source_id,
+                    "source_capabilities": capabilities,  # type: ignore[typeddict-item]
+                    "frame_b64": frame_b64,
+                    "skip": False,
+                    "current_analysis": None,
+                    # Synthesised so vision_node has a target to ask about.
+                    "task_state": {  # type: ignore[typeddict-item]
+                        "parsed_task": {"target": user_query_combined},
+                    },
+                }
+                logger.info(
+                    "monitoring_arm: calling Gemini vision user={} source={} hash={}",
+                    user_id, source_id, frame_hash,
+                )
+                out = await vision_node(seed_state)
+                shared_analysis = out.get("current_analysis")
+                logger.info(
+                    "monitoring_arm: vision result user={} source={} "
+                    "query_match={} query_confidence={} detections={}",
+                    user_id, source_id,
+                    (shared_analysis or {}).get("query_match"),
+                    (shared_analysis or {}).get("query_confidence"),
+                    len((shared_analysis or {}).get("detections", [])),
+                )
+                if shared_analysis:
+                    await redis.setex(cache_key, 30, json.dumps(shared_analysis))
+            except Exception as exc:
+                logger.exception("monitoring_arm: shared vision failed: {}", exc)
+
+        # -------- Fan out per active task. --------
+        async def _run_one(task_id: str) -> None:
+            async with async_session_factory() as db:
+                # Pre-seed current_analysis so vision_node inside the graph
+                # short-circuits instead of re-calling Gemini.
+                await run_monitoring_graph(
+                    task_id=task_id,
+                    user_id=user_id,
+                    source_id=source_id,
+                    source_capabilities=capabilities,
+                    frame_b64=frame_b64,
+                    db=db,
+                    shared_analysis=shared_analysis,
+                )
+
+        results = await asyncio.gather(
+            *[_run_one(tid) for tid in task_ids],
+            return_exceptions=True,
+        )
+        for tid, result in zip(task_ids, results):
+            if isinstance(result, Exception):
+                logger.warning(
+                    "monitoring_arm: task {} graph failed: {!r}", tid, result
+                )
+        logger.info(
+            "monitoring_arm: finished user={} source={} tasks={} analysis_keys={}",
+            user_id, source_id, len(task_ids),
+            list(shared_analysis.keys()) if shared_analysis else None,
+        )
+
+    except Exception as exc:  # pragma: no cover — log-only
+        logger.exception(
+            "monitoring_arm: worker crashed user={} source={}: {}",
+            user_id, source_id, exc,
+        )

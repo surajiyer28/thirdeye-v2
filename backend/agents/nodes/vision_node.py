@@ -217,7 +217,16 @@ def _parse_response(response_text: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 async def vision_node(state: MonitoringState) -> MonitoringState:
-    """Analyse the current frame and update state with the vision result."""
+    """Analyse the current frame and update state with the vision result.
+
+    Cost-control shortcut: if state already carries a `current_analysis`
+    (the caller pre-ran vision and shared the result across N active tasks
+    on the same frame), skip the Gemini call entirely. The caller sets this
+    by passing `current_analysis` in the initial MonitoringState.
+    """
+    if state.get("current_analysis") and not state.get("current_analysis", {}).get("error"):
+        return state
+
     if not state.get("source_capabilities", {}).get("has_video"):
         logger.debug("vision_node: source {} has no video — skipping", state["source_id"])
         return state

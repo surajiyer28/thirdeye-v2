@@ -579,6 +579,7 @@ async def run_monitoring_graph(
     source_capabilities: dict[str, Any],
     frame_b64: str | None,
     db: AsyncSession,
+    shared_analysis: dict[str, Any] | None = None,
 ) -> None:
     """
     Invoke the monitoring graph for one frame cycle.
@@ -586,6 +587,11 @@ async def run_monitoring_graph(
     The DB session is committed here so AlertNode's inserts are persisted.
     Alerts for the passed db session are committed by the caller if needed;
     we call db.commit() only when an alert was actually created.
+
+    `shared_analysis` lets the caller pre-run Gemini once per frame and
+    share the result across all tasks watching that frame — vision_node
+    detects the already-populated `current_analysis` and skips its API
+    call. See backend/services/capture/capture_session_manager.py.
     """
     initial_state: MonitoringState = {
         "task_id": task_id,
@@ -597,7 +603,7 @@ async def run_monitoring_graph(
         "is_cross_camera": False,
         "should_alert": False,
         "alert_data": None,
-        "current_analysis": None,
+        "current_analysis": shared_analysis,
         "reasoning_result": None,
     }
 
