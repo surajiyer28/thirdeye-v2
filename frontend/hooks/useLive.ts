@@ -22,7 +22,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import * as api from "../lib/api";
+import type { Source } from "../lib/types";
 import { WSClient } from "../lib/websocket";
+
+import { useCaptureStream } from "./useCaptureStream";
 
 export interface LiveFrame {
   source_id: string;
@@ -100,6 +103,8 @@ function buildNarrationText(
 // Hook
 // ---------------------------------------------------------------------------
 
+const PRIMARY_SOURCE_NAME = "This Browser";
+
 export function useLive() {
   const [frames, setFrames] = useState<Map<string, LiveFrame>>(new Map());
   const [narrations, setNarrations] = useState<Narration[]>([]);
@@ -111,8 +116,19 @@ export function useLive() {
   });
   const [error, setError] = useState<string | null>(null);
 
+  // The single source-id that the browser's own camera/mic streams for.
+  // Picked (or created) at startSession time. Null when not live.
+  const [captureSourceId, setCaptureSourceId] = useState<string | null>(null);
+  const [captureEnabled, setCaptureEnabled] = useState(false);
+
   const feedRef = useRef<WSClient | null>(null);
   const liveRef = useRef<WSClient | null>(null);
+
+  // Owns getUserMedia + MediaRecorder + /ws/capture.
+  const capture = useCaptureStream({
+    sourceId: captureSourceId,
+    enabled: captureEnabled,
+  });
 
   // Cleanup on unmount — always tear the sockets down, but do NOT auto-stop
   // backend camera workers (they may still be wanted by other clients).
@@ -223,35 +239,84 @@ export function useLive() {
   // -------------------------------------------------------------------------
 
   /**
+   * Pick (or create) the source row that represents the user's own browser.
+   * We need one DB-backed source_id so the backend can tag capture sessions,
+   * memories, and alerts correctly.  We prefer:
+   *   1. an existing phone source (first_person, has_audio + has_video), or
+   *   2. an existing "This Browser" source, or
+   *   3. a freshly-created phone source named "This Browser".
+   */
+  const ensureCaptureSource = useCallback(async (): Promise<Source> => {
+    const existing = await api.listSources();
+    const phone = existing.find(
+      (s) =>
+        s.source_type === "phone" &&
+        s.capabilities?.has_audio &&
+        s.capabilities?.has_video
+    );
+    if (phone) return phone;
+    const named = existing.find((s) => s.name === PRIMARY_SOURCE_NAME);
+    if (named) return named;
+    return api.createSource({
+      name: PRIMARY_SOURCE_NAME,
+      source_type: "phone",
+      stream_url: null,
+      capabilities: {
+        has_audio: true,
+        has_video: true,
+        is_mobile: false,
+        is_wearable: false,
+        pov: "first_person",
+        fixed_location: null,
+      },
+    });
+  }, []);
+
+  /**
    * Start the live session.
    *
-   * 1. Fetch the user's registered sources (if `sourceIds` not passed in).
-   * 2. Call POST /api/v1/sources/{id}/start for each source so the backend
-   *    spins up a camera worker per source. Errors per source are logged but
-   *    do not abort the overall start.
-   * 3. Open the /ws/feed WebSocket so we start receiving frames + analysis.
-   * 4. Open the /ws/live WebSocket (text-mode fallback — see note above).
+   *  1. Pick (or create) the browser-capture source row.
+   *  2. Open /ws/feed + /ws/live for downstream UI updates.
+   *  3. Flip the capture stream on — useCaptureStream handles
+   *     getUserMedia + /ws/capture + MediaRecorder + frame grabber.
+   *  4. Additionally call POST /sources/{id}/start for any other sources
+   *     that have a stream_url (RTSP/webcam) — those run server-side
+   *     via camera_service.
    */
   const startSession = useCallback(
     async (sourceIds?: string[]) => {
       setError(null);
       try {
+        const captureSource = await ensureCaptureSource();
+        setCaptureSourceId(captureSource.id);
+
+        // Build the final list of source_ids that this session is aware of.
         let ids = sourceIds;
         if (!ids) {
           const sources = await api.listSources();
           ids = sources.map((s) => s.id);
         }
+        if (!ids.includes(captureSource.id)) {
+          ids = [captureSource.id, ...ids];
+        }
 
-        // Step (a): start every camera worker on the backend.
-        await Promise.allSettled(ids.map((id) => api.startSource(id)));
+        // Server-side camera workers — only for sources with a stream_url
+        // (RTSP/webcam/ffmpeg). Phone/browser sources are driven by
+        // useCaptureStream below, not by camera_service.
+        const serverSide = (await api.listSources()).filter(
+          (s) => s.stream_url && s.id !== captureSource.id
+        );
+        await Promise.allSettled(
+          serverSide.map((s) => api.startSource(s.id))
+        );
 
-        // Step (b): open /ws/feed to start receiving frames/analysis.
         openFeed();
-
-        // Open /ws/live alongside so switch_on/switch_off/text_query plumbing
-        // is ready — Gemini Live itself is deferred and will stay in fallback
-        // text mode on the server.
         openLive();
+
+        // Flip the capture stream on — this triggers the useCaptureStream
+        // effect that opens /ws/capture, requests getUserMedia, and starts
+        // pushing video_frame + audio_chunk messages to the backend.
+        setCaptureEnabled(true);
 
         setSessionState({
           isLive: true,
@@ -264,19 +329,22 @@ export function useLive() {
         throw e;
       }
     },
-    [openFeed, openLive]
+    [ensureCaptureSource, openFeed, openLive]
   );
 
   /**
-   * Stop the live session: tear down both sockets and ask the backend to stop
-   * each camera worker. Failures in the stop calls are logged but do not
-   * throw.
+   * Stop the live session: turn the capture stream off, close the feed/live
+   * sockets, and stop any server-side camera workers we started.
    */
   const stopSession = useCallback(async () => {
+    setCaptureEnabled(false);
+    setCaptureSourceId(null);
+
     closeFeed();
     closeLive();
 
     const ids = sessionState.sourceIds;
+    // Best-effort: we may have started server-side workers for RTSP sources.
     await Promise.allSettled(ids.map((id) => api.stopSource(id)));
 
     setSessionState({
@@ -308,14 +376,23 @@ export function useLive() {
     }
   }, []);
 
+  const combinedError = error ?? capture.error;
+
   return {
     frames,
     narrations,
     sessionState,
-    error,
+    error: combinedError,
     startSession,
     stopSession,
     toggleConversation,
     sendTextQuery,
+
+    // Browser capture status — useful for UI indicators + local preview.
+    captureSourceId,
+    captureMediaStream: capture.mediaStream,
+    captureIsConnected: capture.isConnected,
+    captureFramesSent: capture.framesSent,
+    captureAudioChunksSent: capture.audioChunksSent,
   };
 }

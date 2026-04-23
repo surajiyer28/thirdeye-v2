@@ -14,7 +14,13 @@
  */
 import * as api from "./api";
 
-export type WSChannel = "live" | "feed" | "alerts" | "monitoring" | "system";
+export type WSChannel =
+  | "live"
+  | "feed"
+  | "alerts"
+  | "monitoring"
+  | "system"
+  | "capture";
 
 export type WSMessage = Record<string, unknown> & { type?: string };
 

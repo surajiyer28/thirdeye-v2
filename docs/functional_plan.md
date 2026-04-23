@@ -326,7 +326,18 @@ Each line is a single PR-sized commit on `functional`. Tick as done.
   - `backend/main.py` — mounts `/ws/capture` via `app.add_api_websocket_route`.
   - Minor: loosened `capture_service.VALID_TRANSITIONS` so `recording → stored` is legal (V2 streaming has no separate "processing" phase; pipeline work is per-chunk).
   - Verified: signed-in client opens `/ws/capture`, gets `capture_ready`, pushes one video_frame + one audio_chunk, gets acks, sends `session_stop` → `session_closed`. DB `capture_sessions` row ends up `status=stored` with `ended_at`. Audio blob saved under `uploads/audio/{session_id}/`. Redis `stream:{source_id}` holds the last frame.
-- [ ] **W3** — frontend: port `useMediaRecorder` + `useWebCamera` from recall-ai. New `useCaptureStream`. Hook into `useLive.startSession`. Verify frames + audio chunks land at backend WS (backend just logs).
+- [x] **W3** — frontend: port `useMediaRecorder` + `useWebCamera` from recall-ai. New `useCaptureStream`. Hook into `useLive.startSession`. ✅ done.
+  - New `frontend/hooks/useMediaRecorder.ts` — ported from `recall-ai/mobile/hooks/useMediaRecorder.ts`. Default chunk interval **10 s** (plan §2). Cycles MediaRecorder stop/start on each tick so every blob is a self-contained webm file Whisper can read.
+  - New `frontend/hooks/useWebCamera.ts` — ported from recall-ai. getUserMedia with audio+video, facingMode toggle, native returns an error.
+  - New `frontend/hooks/useCaptureStream.ts` — the orchestrator. Opens `/ws/capture`, sends `session_start`, starts `useMediaRecorder` for audio chunks, runs a 3 s setInterval frame grabber that draws the video track to a hidden canvas, JPEG-encodes at quality 0.7 and max width 960, sends `video_frame`. Exposes framesSent + audioChunksSent counts and the MediaStream (for local preview in W9).
+  - `frontend/hooks/useLive.ts` — rewritten `startSession` / `stopSession`:
+    - `ensureCaptureSource()` picks the user's first phone source, or a pre-existing "This Browser" source, or creates one.
+    - Flips `useCaptureStream(enabled=true)` — this is what actually makes the browser push frames and audio.
+    - Only calls `api.startSource(id)` for sources that have a `stream_url` (RTSP / webcam URL). Phone/browser sources are client-driven now.
+    - Returns three new fields: `captureSourceId`, `captureMediaStream`, `captureFramesSent`, `captureAudioChunksSent`. Chat/Live screens will use these in later commits.
+  - `frontend/lib/websocket.ts` + `frontend/lib/api.ts` — added `"capture"` to the `WSChannel` union / `wsUrl` helper signature.
+  - Verified: `tsc --noEmit` clean; `npx expo export --platform web` builds the production bundle with zero errors (Node heap bumped to 6 GB for Metro). Re-ran the W2 `/ws/capture` smoke test — still green.
+  - **Browser test** (user action): `cd frontend && NODE_OPTIONS="--max-old-space-size=6144" npx expo start --web`, open http://localhost:8081, log in, press Go Live → grant camera + mic → `docker logs -f thirdeye_backend` should show `capture_session_manager.on_audio_chunk` and `monitoring_arm[STUB]` log lines every 3 s / 10 s.
 - [ ] **W4** — backend: wire audio_chunk → triage_graph → pipeline → Memory. Confirm the frame-less case (audio only) creates memories. Fix NER visibility on memory-detail response.
 - [ ] **W5** — backend: wire video_frame → monitoring_graph invocation. Add vision-result caching per frame_hash. Confirm Alert rows get created.
 - [ ] **W6** — frontend: verify `/ws/alerts` → Alerts screen flows end-to-end with the synthetic-alert `__test` endpoint (+ real alerts).

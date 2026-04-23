@@ -169,7 +169,13 @@ async function toFormFile(
 // ---------------------------------------------------------------------------
 
 export async function wsUrl(
-  channel: "live" | "feed" | "alerts" | "monitoring" | "system"
+  channel:
+    | "live"
+    | "feed"
+    | "alerts"
+    | "monitoring"
+    | "system"
+    | "capture"
 ): Promise<string> {
   const base = API_BASE_URL.replace(/^http/, "ws");
   const token = await getToken();
