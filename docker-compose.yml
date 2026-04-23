@@ -1,0 +1,69 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: thirdeye_postgres
+    environment:
+      POSTGRES_USER: thirdeye
+      POSTGRES_PASSWORD: thirdeye_dev
+      POSTGRES_DB: thirdeye
+    ports:
+      - "5432:5432"
+    volumes:
+      - thirdeye_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U thirdeye -d thirdeye"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: thirdeye_redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: thirdeye_chromadb
+    ports:
+      - "8001:8000"
+    volumes:
+      - thirdeye_chroma:/chroma/chroma
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: thirdeye_backend
+    env_file:
+      - .env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: thirdeye
+      POSTGRES_PASSWORD: thirdeye_dev
+      POSTGRES_DB: thirdeye
+      REDIS_URL: redis://redis:6379
+      CHROMA_HOST: chromadb
+      CHROMA_PORT: 8000
+      GOOGLE_APPLICATION_CREDENTIALS: /root/.config/gcloud/application_default_credentials.json
+    volumes:
+      - C:\Users\gauri\AppData\Roaming\gcloud:/root/.config/gcloud:ro
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      chromadb:
+        condition: service_started
+
+volumes:
+  thirdeye_pg:
+  thirdeye_chroma:

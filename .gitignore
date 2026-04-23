@@ -1,0 +1,29 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.env
+.env.local
+*.sqlite3
+*.log
+.DS_Store
+.idea/
+.vscode/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+node_modules/
+.expo/
+uploads/
+# reference repos — not part of this project's history
+ThirdEye/
+recall-ai/
+# large/transient
+test_audio.wav
+frontend/dist/
+frontend/node_modules/
+.venv/

@@ -1,0 +1,263 @@
+Fair enough, and you're right to be frustrated. Here's the comprehensive summary of everything we discussed:
+
+---
+
+**Third Eye V2 — Full Product Summary**
+
+**What it is:**
+An ambient intelligence platform that connects cameras, microphones, and wearable devices to a unified AI backend. Same user, unified memory — home surveillance and personal memory augmentation are one system.
+
+**Three layers that activate simultaneously on one Start button:**
+
+1. **Passive Capture** — always on, all sources. Everything captured goes through a triage agent that decides what's worth storing. Not everything is stored — only meaningful content.
+
+2. **Background Monitoring** — pre-defined natural language tasks (e.g. "alert me if someone enters the front door") watching all cameras in scope. Alerts fire independently via push notification and email regardless of what the user is doing.
+
+3. **Live Conversation** — gated by wake word or button tap. When active, answers questions in real time grounded in current camera feed and stored memories. Uses Gemini Live for voice streaming (currently deferred — SDK limitation, falls back to text).
+
+**Input sources:**
+- Phone camera (mobile, first-person, has audio + video)
+- IP cameras / webcams (fixed, may or may not have audio)
+- Smart glasses (future scope)
+
+Each source has a capability profile: `has_audio`, `has_video`, `is_mobile`, `is_wearable`, `pov`, `fixed_location`. The pipeline skips stages based on capabilities (e.g. no Whisper if `has_audio=False`).
+
+**Memory triage (pre-storage, three tiers):**
+- **Tier 1** — always store full: explicit user commands, active monitoring matches, action items with named owner + concrete verb + time reference + deliverable, deliberate captures
+- **Tier 2** — store intelligently filtered: named entities, decisions, scene changes, location changes, questions implying follow-up
+- **Tier 3** — discard or minimal footprint: noise, silence, sensitivity detected, vague verbal filler
+
+Pre-storage deduplication via Redis cache of recent embeddings (24h window, similarity threshold 0.92). Specificity check for tasks/notes to prevent storing vague verbal filler like "I should probably look into that."
+
+Sensitivity detected → downgrade to Tier 3. PII redaction deferred to later phase.
+
+**Memory storage — three complementary stores:**
+- **ChromaDB** — 1408-d vectors from Google Multimodal Embedding 2. Text and image embeddings in the same vector space enabling cross-modal retrieval
+- **PostgreSQL knowledge graph** — entity nodes (person/place/object/date/action_item) + typed relationship edges. Fuzzy entity resolution via rapidfuzz
+- **PostgreSQL temporal index** — time-range queries, session boundaries
+
+**Retrieval — hybrid search with RRF:**
+Three parallel channels: vector similarity + knowledge graph traversal + temporal filter. Merged via Reciprocal Rank Fusion. Confidence scoring: high (2-3 channels), medium (1 channel strong), low (weak single channel).
+
+**Claude for everything reasoning:**
+- Query parsing → structured intent + entities + time reference
+- Answer generation grounded in retrieved memories with citations
+- Reasoning agent for monitoring (temporal progression analysis)
+- Summarisation
+
+**Monitoring agents (LangGraph):**
+- Per-source observation history scoped to each source (not global — fixes ThirdEye bug)
+- Task-level merged history for cross-camera tasks
+- Three subgraphs: object detection, state change (with baseline tracking), cross-camera
+- Alert cooldown per task to prevent duplicate alerts
+- Persistent tasks (user explicitly confirms) reload on Start. Ephemeral tasks expire with session
+
+**Alert delivery:** Push (Firebase FCM) + Email (Resend) with embedded frame image
+
+**Frontend:**
+- React Native + Expo — single codebase for iOS, Android, Web
+- Platform-specific navigation: WebShell (sidebar) on web, MobileShell (tab bar) on mobile
+- Shared screens and components underneath
+- Theme: ThirdEye light theme (white background, #2563EB primary blue, gray palette)
+- Primary screen: Chat tab with Go Live button
+
+**Chat screen (primary landing screen):**
+- Go Live button starts all three layers simultaneously
+- Shows source count + active task count when live
+- Conversation switch (mic button) gates Gemini Live responses
+- Text chat always available regardless of live state
+- Memory-grounded answers with source citations
+- Conversation starters when empty
+
+**Other screens:**
+- Live — camera grid (2 col mobile, 4 col web), scene analysis feed, Add Camera modal
+- Monitor — monitoring task list, NL command input, persistence confirmation modal
+- Alerts — filter tabs (All/Critical/Warning/Info), alert cards with frame thumbnails, acknowledge/dismiss
+- Timeline — chronological memory browser grouped by day
+- Analytics (web only) — stats dashboard
+- Settings — account, sources, privacy zones, quiet hours, retention, delete all data
+
+**Backend architecture:**
+- FastAPI monolith, microservices-ready module boundaries
+- LangGraph orchestrates logic within each service module
+- Redis for shared state, pub/sub, dedup cache, conversation history
+- PostgreSQL async SQLAlchemy + Alembic migrations
+- All endpoints JWT-authenticated, all queries user-scoped
+
+**Tech stack:**
+- `google-genai` (NOT `google-generativeai`) with Vertex AI + ADC for all Gemini calls except Live
+- Gemini Live uses API key + `http_options={"api_version": "v1beta"}` (currently in fallback)
+- Claude API for reasoning, summarisation, answer generation
+- OpenAI Whisper for STT
+- spaCy `en_core_web_trf` for NER
+- Resend for email
+- Firebase Admin SDK for push
+
+**Two reference codebases:**
+- `ThirdEye/` (feature/multi-camera branch) — surveillance system with Vision Agent, Command Agent, Reasoning Agent, camera workers, WebSocket manager, alert system, auth system, email service
+- `recall-ai/` (main branch) — personal memory system with capture pipeline, hybrid search, RRF fusion ranker, knowledge graph, NER service, conversation history, privacy controls, mobile app
+
+**Key reuse decisions:**
+- RecallAI's retrieval stack (hybrid_search.py, fusion_ranker.py, vector_store.py, knowledge_graph.py) — use verbatim
+- ThirdEye's agent prompt engineering (vision_node, command_node, reasoning_node) — keep prompts verbatim, refactor into LangGraph nodes
+- ThirdEye's auth system — replace python-jose with PyJWT
+- RecallAI's Expo mobile app — use as frontend base, extend with ThirdEye screens
+- RecallAI's pipeline.py — add triage gate, source capability checks
+
+**Deployment:**
+- GCP Cloud Run for backend
+- ADC via gcloud volume mount (org policy blocks service account key creation)
+- Cloud SQL PostgreSQL
+- Memorystore Redis
+- Docker Compose for local dev
+
+**Explicitly deferred (do not build):**
+- Gemini Live voice streaming (SDK limitation)
+- Smart glasses hardware integration
+- Gemma 4 / local model inference
+- PII redaction pipeline
+- Kubernetes
+- Dark mode
+- Calendar API integration
+- Neo4j knowledge graph
+
+---
+
+That's everything. Give that directly to Claude Code or Opus in Cursor with the instruction to read both reference codebases and build what it can. Good luck.
+
+
+
+Functional requirements :
+
+
+**Third Eye V2 — Functional Requirements**
+
+**Core concept:**
+One Start button activates everything simultaneously. Same user, unified memory — home surveillance and personal memory augmentation are one system.
+
+---
+
+**1. Session Management**
+- Single Start/Stop button activates all three layers at once
+- On Start: passive capture begins, persistent monitoring tasks reload and activate, live conversation becomes available
+- On Stop: session ends, ephemeral tasks expire, persistent tasks saved for next session
+
+---
+
+**2. Passive Capture**
+- Captures audio, video, and images from all connected sources simultaneously
+- Runs a triage agent on every captured segment before storing anything
+- Triage Tier 1 (always store full): explicit user commands, monitoring task matches, action items with named owner + concrete verb + time reference + deliverable
+- Triage Tier 2 (store filtered): named entities, decisions, scene changes, location changes, questions implying follow-up
+- Triage Tier 3 (discard): silence, noise, sensitivity detected, vague verbal filler
+- Pre-storage deduplication: checks last 24h of stored embeddings before creating a new memory — merges or discards duplicates
+- Specificity check for tasks/notes: must have at least 2 of — named owner, concrete action verb, time reference, deliverable — otherwise downgraded to Tier 3
+- Sensitivity detected → downgrade to Tier 3 (no storage)
+- Source capability check: skips Whisper if source has no audio, skips vision analysis if source has no video
+
+---
+
+**3. Background Monitoring**
+- User defines monitoring tasks in natural language (e.g. "alert me when someone enters the front door")
+- System parses NL command into structured task with task type, target, scope, confidence thresholds
+- Three task types: object detection, state change detection (with baseline tracking), cross-camera monitoring
+- Scope per task: all sources, specific source(s), or conditional
+- Baseline tracking for state-change tasks: system captures initial scene state, then monitors for deviation
+- Per-source observation history: each source maintains its own observation history (not shared across sources)
+- Cross-camera tasks: merged observation history across all sources in scope
+- Alert cooldown per task: no duplicate alerts within configurable window
+- Dual-model reasoning: Gemini Flash for frame analysis, Claude Haiku for temporal progression reasoning
+- On task creation: UI always asks "Keep this task running after you stop the session?" — user explicitly chooses persistent or ephemeral
+- Persistent tasks: stored in DB, reload automatically on next Start
+- Ephemeral tasks: session-scoped, expire when session stops
+- Monitoring fires alerts regardless of whether live conversation is active
+
+---
+
+**4. Alert System**
+- Immediate alerts: fire when monitoring task confidence threshold met or dangerous keyword detected
+- Alert severity: CRITICAL, WARNING, INFO
+- Alert contains: title, message, severity, camera frame image, detected objects, timestamp, source
+- Delivery: push notification (Firebase FCM) AND email (Resend) with embedded frame image
+- Real-time push to frontend via WebSocket
+- Alert acknowledgement and dismissal
+- Alert history browsable and filterable by severity
+
+---
+
+**5. Live Conversation**
+- Gated by wake word or button tap — system does not respond to ambient speech unless switch is on
+- Primary input source: phone camera or glasses (whichever is active)
+- All cameras available as context regardless of which is primary
+- When switch is on: answers questions grounded in current camera feed + full memory store
+- When switch is off: continues passive capture silently, monitoring still runs
+- Multi-turn conversation: follow-up questions use previous turn's context
+- Gemini Live for voice streaming (currently deferred — falls back to text chat)
+- Text chat always available regardless of live state
+
+---
+
+**6. Memory Storage & Retrieval**
+- Three-store model: ChromaDB vectors + PostgreSQL knowledge graph + PostgreSQL temporal index
+- Google Multimodal Embedding 2 (1408-d): text and image in same vector space enabling cross-modal retrieval
+- Knowledge graph: entity nodes (person/place/object/date/action_item) + typed relationship edges
+- Fuzzy entity resolution: "Prof. Johnson" and "Professor Johnson" resolve to same entity node
+- Hybrid search: three parallel channels (vector similarity + knowledge graph + temporal filter) merged via Reciprocal Rank Fusion
+- Confidence scoring: high (2-3 channels), medium (1 channel strong), low (weak single channel)
+- Claude answer generation: grounded in retrieved memories, cites timestamps and locations, distinguishes user speech from others, flags low confidence explicitly
+- Conversation history: persisted in Redis per user, 24h TTL, last 20 turns
+
+---
+
+**7. Input Sources**
+- Phone camera: mobile, first-person, has audio + video
+- IP camera: fixed location, video only or video + audio
+- Webcam: fixed, video only or video + audio
+- Smart glasses: wearable, first-person, has audio + video (future scope)
+- Each source has capability profile: has_audio, has_video, is_mobile, is_wearable, pov, fixed_location
+- Pipeline stages skip based on capabilities
+
+---
+
+**8. Privacy Controls**
+- Privacy zones: GPS-based no-capture zones, capture silently discarded if inside zone
+- Quiet hours: user-defined time windows where all capture is disabled
+- Sensitivity detection: content with sensitive signals downgraded to Tier 3
+- Raw data lifecycle: audio discarded after transcription, video discarded after frame extraction, standalone images retained
+- Individual memory deletion
+- Bulk delete all data
+
+---
+
+**9. Proactive Notifications**
+- Event-driven (not timer-based): fires on location change, new capture complete, calendar overlap
+- Surfaces forgotten action items due in next 24h
+- Surfaces memories connected to current location
+- Surfaces unresolved threads from past captures
+- Claude generates concise notification string
+- Batches multiple triggers into single notification to avoid fatigue
+
+---
+
+**10. Frontend**
+- Web app: sidebar navigation (Chat, Live, Timeline, Alerts, Monitor, Analytics, Settings)
+- Mobile app: tab bar navigation (Chat, Live, Timeline, Alerts, Monitor)
+- Same screens and components on both platforms
+- Theme: ThirdEye light theme (white background, #2563EB primary blue)
+- Primary landing screen: Chat tab
+- Go Live button on Chat screen starts all three layers
+- Live screen: camera grid, scene analysis feed, Add Camera modal
+- Monitor screen: task list, NL command input, persistence confirmation modal
+- Alerts screen: filter tabs, alert cards with frame thumbnails
+- Timeline screen: chronological memory browser grouped by day
+- Memory detail screen: transcript, summary, entities, images, delete
+- Analytics screen (web only): stats dashboard
+- Settings screen: account, sources, privacy controls, notifications, about
+
+---
+
+**11. Authentication**
+- Email + password signup
+- Email verification before account activation
+- JWT-based sessions
+- All data strictly scoped per user — no cross-user data leakage
