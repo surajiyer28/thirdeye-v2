@@ -343,12 +343,19 @@ export interface NotificationItem {
   message: string;
   memory_ids?: string[] | null;
   is_read: boolean;
+  delivered: boolean;
   created_at: string;
 }
 
 export interface NotificationList {
   notifications: NotificationItem[];
   total: number;
+}
+
+export interface WsNotificationMessage {
+  type: "notification";
+  timestamp: string;
+  notification: NotificationItem;
 }
 
 // ---------------------------------------------------------------------------

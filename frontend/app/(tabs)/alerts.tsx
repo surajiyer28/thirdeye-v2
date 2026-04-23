@@ -21,6 +21,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { AlertCard } from "../../components/ui/AlertCard";
 import { useTheme } from "../../contexts/ThemeContext";
 import { useAlerts } from "../../hooks/useAlerts";
+import { useNotifications } from "../../hooks/useNotifications";
 import { BorderRadius, FontSize, Spacing } from "../../lib/constants";
 import type { AlertSeverity } from "../../lib/types";
 
@@ -49,10 +50,21 @@ export default function AlertsScreen() {
     refetch,
   } = useAlerts();
 
+  const {
+    notifications,
+    unread: notificationsUnread,
+    dismiss: dismissNotification,
+  } = useNotifications();
+
   const filtered = useMemo(() => {
     if (filter === "all") return alerts;
     return alerts.filter((a) => a.severity === filter);
   }, [alerts, filter]);
+
+  const proactiveStrip = useMemo(
+    () => notifications.filter((n) => !n.is_read).slice(0, 3),
+    [notifications]
+  );
 
   return (
     <View style={[styles.root, { backgroundColor: colors.background }]}>
@@ -112,6 +124,45 @@ export default function AlertsScreen() {
           );
         })}
       </View>
+
+      {proactiveStrip.length > 0 ? (
+        <View style={styles.notifStrip}>
+          {proactiveStrip.map((n) => (
+            <Pressable
+              key={n.id}
+              onPress={() => void dismissNotification(n.id)}
+              style={({ pressed }) => [
+                styles.notifCard,
+                {
+                  backgroundColor: colors.infoBg,
+                  borderColor: colors.primary,
+                  opacity: pressed ? 0.7 : 1,
+                },
+              ]}
+            >
+              <Ionicons
+                name="sparkles-outline"
+                size={14}
+                color={colors.primary}
+                style={{ marginRight: Spacing.xs }}
+              />
+              <Text
+                style={[styles.notifText, { color: colors.text }]}
+                numberOfLines={2}
+              >
+                {n.message}
+              </Text>
+            </Pressable>
+          ))}
+          {notificationsUnread > proactiveStrip.length ? (
+            <Text
+              style={[styles.notifMore, { color: colors.textSecondary }]}
+            >
+              + {notificationsUnread - proactiveStrip.length} more
+            </Text>
+          ) : null}
+        </View>
+      ) : null}
 
       {error ? (
         <Text style={[styles.errorText, { color: colors.critical }]}>{error}</Text>
@@ -220,4 +271,19 @@ const styles = StyleSheet.create({
   },
   emptyTitle: { fontSize: FontSize.lg, fontWeight: "700" },
   emptySub: { fontSize: FontSize.sm, textAlign: "center" },
+  notifStrip: {
+    paddingHorizontal: Spacing.lg,
+    paddingTop: Spacing.md,
+    gap: Spacing.xs,
+  },
+  notifCard: {
+    flexDirection: "row",
+    alignItems: "center",
+    borderWidth: 1,
+    borderRadius: BorderRadius.md,
+    paddingHorizontal: Spacing.md,
+    paddingVertical: Spacing.sm,
+  },
+  notifText: { flex: 1, fontSize: FontSize.sm },
+  notifMore: { fontSize: FontSize.xs, paddingHorizontal: Spacing.xs },
 });

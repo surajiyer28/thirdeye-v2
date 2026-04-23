@@ -110,6 +110,11 @@ class CaptureContext:
 _contexts: dict[str, CaptureContext] = {}
 _contexts_lock = asyncio.Lock()
 
+# Module-level hard refs so fire-and-forget proactive-agent tasks aren't
+# garbage-collected before they finish. Tasks self-remove in their
+# done-callback (see _memory_arm_worker).
+_proactive_tasks: set[asyncio.Task] = set()
+
 
 # ---------------------------------------------------------------------------
 # Audio persistence
@@ -517,6 +522,23 @@ async def _memory_arm_worker(
                 source_id=source_id,
                 capabilities=capabilities,
             )
+
+            # -------- 5. Proactive Notification Agent (F8 / W7) --------
+            # Fire-and-forget: the proactive agent inspects pending action
+            # items + similar past memories and maybe emits a Notification.
+            # Never awaited — heavy Claude + hybrid_search work must not
+            # block the memory arm's return path.
+            mem_final = await _get_session_memory(db, session.id)
+            if mem_final is not None and mem_final.tier != 3:
+                from backend.services.notification.proactive_agent import (
+                    on_new_capture,
+                )
+                task = asyncio.create_task(
+                    on_new_capture(user_id=user_id, memory_id=mem_final.id)
+                )
+                # Keep a reference so the task isn't GC'd mid-flight.
+                _proactive_tasks.add(task)
+                task.add_done_callback(_proactive_tasks.discard)
 
     except Exception as exc:  # pragma: no cover — log-only
         logger.exception(

@@ -49,6 +49,7 @@ class NotificationOut(BaseModel):
     message: str
     memory_ids: Optional[list[str]] = None
     is_read: bool
+    delivered: bool = False
     created_at: datetime
 
 
